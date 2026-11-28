@@ -356,7 +356,7 @@ function _newton_barrier_step!(
     ok = if mode === :direct
         solve_kkt_dense!(st, m, opts)
     else
-        (solve_kkt_krylov!(st, m, opts) || solve_kkt_dense!(st, m, opts))
+        solve_kkt_krylov!(st, m, opts) || solve_kkt_dense!(st, m, opts)
     end
     ok || return (:fail, dual_inf, primal_inf)
     dx = _dx(st)
@@ -912,6 +912,7 @@ function _full_jacobian(m::IPMModel, x::AbstractVector)
         push!(rows, Matrix(J))
     end
     m.linAeq !== nothing && push!(rows, Matrix(m.linAeq))
+    isempty(rows) && return zeros(0, m.n)
     return reduce(vcat, rows)
 end
 
@@ -946,20 +947,22 @@ function _projected_dual(m::IPMModel, x::AbstractVector, r::AbstractVector)
     lb = vcat(fill(0.0, nineq), fill(-Inf, meq), fill(0.0, nb))
     G = P * P' + 1e-10 * I
     b = P * r
-    λ = G \ b
+    # the stationarity residual is r + P'λ, so the unconstrained multipliers
+    # are λ = -(PP')⁻¹(P r); the sign constraints apply to these λ
+    λ = -(G \ b)
     active = λ .< lb
     for _ in 1:10
         any(active) || break
         free = .!active
         Gf = G[free, free]
-        λf = Gf \ (b[free] - G[free, active] * lb[active])
+        λf = -(Gf \ (b[free] + G[free, active] * lb[active]))
         λ[free] .= λf
         λ[active] .= lb[active]
         activem = λ .< lb .- 1e-12
         activem == active && break
         active = activem
     end
-    rp = r - P' * λ
+    rp = r + P' * λ
     return maximum(abs, rp)
 end
 
