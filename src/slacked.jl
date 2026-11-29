@@ -790,14 +790,14 @@ function slacked_merit(
     return φ + ν * (sum(abs, cE) + sum(abs, cI .+ s))
 end
 
-# Step bound from the variable bounds and the slacks.
+# Step bound from the variable bounds and the slacks (the primal
+# fraction-to-boundary; the duals take the line-search-scaled step, as in
+# Uno's assemble_trial_iterate with scale_duals_with_step_length = true).
 function _slacked_bound_step(
     x::AbstractVector,
     s::AbstractVector,
     dx::AbstractVector,
     ds::AbstractVector,
-    dlamI::AbstractVector,
-    lamI::AbstractVector,
     m::IPMModel,
     opts::IPMOptions,
     mu::Float64,
@@ -814,9 +814,33 @@ function _slacked_bound_step(
     @inbounds for i in eachindex(s)
         ds[i] < -1e-16 && (αmax = min(αmax, -s[i] / ds[i]))
     end
-    τ = opts.tau
-    α = τ * αmax
+    # NOTE: the WB adaptive factor τ = max(τ_min, 1 - μ) goes here once the
+    # filter line search (WB gap 5) provides the feasibility pressure — with
+    # the current exact-penalty Armijo, the near-full endgame steps wander
+    # out of the feasible region after the μ-stagnation escape. The bound
+    # relaxation below already handles the on-bound rounding it introduces.
+    α = opts.tau * αmax
     return α < 0.0 ? 0.0 : min(α, 1.0)
+end
+
+# Ipopt's AdjustVariableBounds / Uno's relax_bounds_around: when the slack
+# to a finite bound falls below eps·min(1, μ) (the adaptive τ = max(τ_min,
+# 1 - μ) can round a step exactly onto the bound once (1 - τ) falls below
+# the FP resolution), move the bound outward so the slack stays safe and
+# the barrier Hessian μ/(x - xb)² never sees a zero denominator. The bound
+# is moved (not the iterate), so the primal evaluations are unchanged.
+function _relax_bounds_around!(m::IPMModel, x::AbstractVector, mu::Float64)
+    min_slack = eps() * min(1.0, mu)
+    @inbounds for i in 1:m.n
+        m.fixed_bounds[i] && continue
+        if isfinite(m.xl[i]) && x[i] - m.xl[i] < min_slack
+            m.xl[i] = min(x[i] - min_slack, prevfloat(x[i]))
+        end
+        if isfinite(m.xu[i]) && m.xu[i] - x[i] < min_slack
+            m.xu[i] = max(x[i] + min_slack, nextfloat(x[i]))
+        end
+    end
+    return nothing
 end
 
 # ---------------------------------------------------------------------------
@@ -1086,7 +1110,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         end
 
         # --- backtracking on the exact-penalty merit ---
-        α = _slacked_bound_step(st.x, st.s, dx, ds, dlamI, st.lamI, m, opts, st.mu)
+        α = _slacked_bound_step(st.x, st.s, dx, ds, m, opts, st.mu)
         φ0 = slacked_merit(m, st, st.x, st.s, opts; ν=ν)
         accepted = false
         while α > 1e-14
@@ -1108,6 +1132,12 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         st.x .= st.x .+ α .* dx
         st.s .= st.s .+ α .* ds
         st.lamE .+= α .* view(dlam, 1:mE)
+        # the λI are the row duals of the slacked constraints (the WB
+        # constraint duals: the line-search-scaled step, since
+        # scale_duals_with_step_length = true); their positivity — the
+        # implied bound duals z = μ/s stay positive through the slack
+        # fraction-to-boundary — is enforced by the projection (the κ_Σ
+        # reset in the condensed form)
         st.lamI .+= α .* dlamI
         st.lamI .= max.(st.lamI, 0.0)
         # μ-aware slack floor: the fixed s_min clamp freezes the slacks far
@@ -1115,6 +1145,12 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # the implied multipliers λI = μ/s near zero and turning the Σ block
         # μ/s² into a damping wall for the multiplier updates.
         st.s .= max.(st.s, min(opts.s_min, 1e-3 * st.mu))
+        # the adaptive τ (→ 1 as μ → 0) can round a step exactly onto a
+        # bound once the (1-τ) slack falls below the FP resolution; move
+        # the bound outward instead of letting the barrier Hessian see a
+        # zero slack (Ipopt's AdjustVariableBounds / Uno's
+        # relax_bounds_around)
+        _relax_bounds_around!(m, st.x, st.mu)
 
         # --- μ update (quality-function rule) with a stagnation escape ---
         E_mu = max(dual_inf, s_dual_inf, primal_inf)
