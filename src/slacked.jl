@@ -1152,19 +1152,46 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # relax_bounds_around)
         _relax_bounds_around!(m, st.x, st.mu)
 
-        # --- μ update (quality-function rule) with a stagnation escape ---
-        E_mu = max(dual_inf, s_dual_inf, primal_inf)
+        # --- μ update (Ipopt Eq. 7, the Uno/Ipopt scalings) with a
+        # stagnation escape ---
+        # the primal-dual error from the explicit multipliers, scaled by
+        # the multiplier 1-norm over the system size
+        # (residual_scaling_threshold = 100): the degenerately active sets
+        # (cost-piece definitions) carry large phantom duals and no longer
+        # pin the stationarity measure. The centrality is the shifted
+        # complementarity λI·s - μ in the product form (Uno's
+        # compute_centrality_error).
+        nlb = count(i -> !m.fixed_bounds[i] && isfinite(m.xl[i]), 1:m.n)
+        nub = count(i -> !m.fixed_bounds[i] && isfinite(m.xu[i]), 1:m.n)
+        sc_stat = max(
+            1.0,
+            (sum(abs, st.lamI) + sum(abs, st.lamE)) / (100 * (mE + mI + nlb + nub)),
+        )
+        sc_comp = max(1.0, sum(abs, st.lamI) / (100 * max(mI, 1)))
+        centrality = isempty(st.lamI) ? 0.0 : maximum(abs, st.lamI .* st.s .- st.mu)
+        E_mu = max(dual_inf / sc_stat, primal_inf, centrality / sc_comp)
         stagnant = st.last_E <= 1.1 * E_mu
         st.last_E = E_mu
-        if E_mu <= opts.theta_mu * st.mu ||
-            E_mu <= 1e-3 ||
+        # the WB Eq. 7 decrease: μ ← max(μ_min, min(k_μ μ, μ^θ_μ)) — the
+        # same formula for the quality rule and the forced (stagnation)
+        # decreases (Uno's force_barrier_parameter_decrease)
+        if E_mu <= opts.theta_mu * st.mu
+            # NOTE: the WB while-form (μ can drop several times per
+            # iteration once E_μ is tiny, recomputing the centrality) goes
+            # here with the filter line search (WB gap 5); the exact-penalty
+            # Armijo cannot follow the multi-drop steps and loosens the
+            # endgame. Single decrease for now.
+            st.mu = max(
+                opts.mu_min,
+                min(
+                    opts.mu_linear_decrease_factor * st.mu,
+                    st.mu^opts.mu_superlinear_decrease_power,
+                ),
+            )
+        elseif E_mu <= 1e-3 ||
             primal_inf <= 100 * opts.tol ||
             (stagnant && primal_inf <= 1e-3)
-            if E_mu <= opts.theta_mu * st.mu
-                st.mu = max(opts.mu_min, st.mu^opts.mu_superlinear_decrease_power)
-            else
-                st.mu = max(opts.mu_min, opts.mu_linear_decrease_factor * st.mu)
-            end
+            st.mu = max(opts.mu_min, opts.mu_linear_decrease_factor * st.mu)
         end
 
         opts.verbose && println(
