@@ -945,6 +945,38 @@ function assemble_kkt_sparse!(
     return sparse(I, J, V, N, N)
 end
 
+# The LDLᵀ solve with the minimum-norm truncation on the D pivots at or
+# below the numerical noise floor — the sparse equivalent of the dense
+# scaled-eigen truncation, keeping the near-singular directions from
+# amplifying the residual.
+function _ldl_truncated_solve!(sol::AbstractVector, F, rhs::AbstractVector, thresh::Float64)
+    n = F.n
+    y = rhs[F.P]
+    Lp, Li, Lx, D = F.Lp, F.Li, F.Lx, F.d
+    @inbounds for j in 1:n
+        xj = y[j]
+        for p in Lp[j]:(Lp[j + 1] - 1)
+            xj -= Lx[p] * y[Li[p]]
+        end
+        y[j] = xj
+    end
+    dmax = maximum(abs, D)
+    @inbounds for j in 1:n
+        if abs(D[j]) <= thresh * dmax
+            y[j] = 0.0
+        else
+            y[j] /= D[j]
+        end
+    end
+    @inbounds for j in n:-1:1
+        for p in Lp[j]:(Lp[j + 1] - 1)
+            y[j] -= Lx[p] * y[Li[p]]
+        end
+    end
+    sol .= y
+    return sol
+end
+
 function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8)
     n = st.n
     δc = δc0
@@ -958,9 +990,19 @@ function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Fl
     end
     for trial in 1:14
         K = _fill_kkt_sparse!(cache, m, st, opts, δw, δc)
+        # diagonal-congruent scaling (inertia-invariant): the unscaled
+        # pivots span ~1e-8 (the δc block) to ~1e10 (the barrier curvature),
+        # which triggers the factorization's pivot regularization and
+        # mangles the equality-multiplier directions
+        s = sqrt.(max.(abs.(diag(K)), 1e-20))
+        Ks = Symmetric(
+            sparse(
+                cache.I, cache.J, cache.vals ./ s[cache.I] ./ s[cache.J], cache.N, cache.N
+            ),
+        )
         F = cache.F
         okf = try
-            LDLFactorizations.ldl_factorize!(Symmetric(K), F)
+            LDLFactorizations.ldl_factorize!(Ks, F)
             true
         catch
             false
@@ -971,7 +1013,9 @@ function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Fl
             npos = count(>(1e-12 * dmax), D)
             nneg = count(<(-1e-12 * dmax), D)
             if npos == n && npos + nneg == size(K, 1)
-                st.sol .= F \ copy(st.rhs)
+                sols = zeros(st.n + st.mE)
+                _ldl_truncated_solve!(sols, F, copy(st.rhs) ./ s, 1e-14)
+                st.sol .= sols ./ s
                 return true
             end
         end

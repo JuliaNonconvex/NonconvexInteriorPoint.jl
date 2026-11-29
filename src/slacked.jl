@@ -684,9 +684,19 @@ function solve_slacked_kkt_sparse!(
     end
     for trial in 1:14
         K = _fill_slacked_kkt_sparse!(cache, m, st, opts, δw, δc)
+        # diagonal-congruent scaling (inertia-invariant), as in the dense
+        # path: the unscaled pivots span ~1e-8 (δc) to ~1e10 (the barrier
+        # curvature), which would trigger the factorization's pivot
+        # regularization and mangle the equality-multiplier directions
+        s = sqrt.(max.(abs.(diag(K)), 1e-20))
+        Ks = Symmetric(
+            sparse(
+                cache.I, cache.J, cache.vals ./ s[cache.I] ./ s[cache.J], cache.N, cache.N
+            ),
+        )
         F = cache.F
         okf = try
-            LDLFactorizations.ldl_factorize!(Symmetric(K), F)
+            LDLFactorizations.ldl_factorize!(Ks, F)
             true
         catch
             false
@@ -697,7 +707,9 @@ function solve_slacked_kkt_sparse!(
             npos = count(>(1e-12 * dmax), D)
             nneg = count(<(-1e-12 * dmax), D)
             if npos == n && npos + nneg == size(K, 1)
-                st.sol .= F \ copy(st.rhs)
+                sols = zeros(size(K, 1))
+                _ldl_truncated_solve!(sols, F, copy(st.rhs) ./ s, 1e-14)
+                st.sol .= sols ./ s
                 return true
             end
         end
