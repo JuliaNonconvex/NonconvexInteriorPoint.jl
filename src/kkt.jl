@@ -949,6 +949,22 @@ end
 # below the numerical noise floor — the sparse equivalent of the dense
 # scaled-eigen truncation, keeping the near-singular directions from
 # amplifying the residual.
+# The scaled KKT in the cached (column, row)-sorted triple order, built
+# directly as a CSC (the sparse() constructor would re-sort the 15k+ triples
+# per solve, ~1s at the case118 scale).
+function _scaled_kkt_csc(cache::SparseKKTCache, s::AbstractVector)
+    N = cache.N
+    nnzK = length(cache.I)
+    colptr = zeros(Int, N + 1)
+    @inbounds for k in 1:nnzK
+        colptr[cache.J[k] + 1] += 1
+    end
+    cumsum!(colptr, colptr)
+    colptr .+= 1
+    vals = cache.vals ./ s[cache.I] ./ s[cache.J]
+    return Symmetric(SparseMatrixCSC(N, N, colptr, cache.I, vals))
+end
+
 function _ldl_truncated_solve!(sol::AbstractVector, F, rhs::AbstractVector, thresh::Float64)
     n = F.n
     y = rhs[F.P]
@@ -994,12 +1010,8 @@ function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Fl
         # pivots span ~1e-8 (the δc block) to ~1e10 (the barrier curvature),
         # which triggers the factorization's pivot regularization and
         # mangles the equality-multiplier directions
-        s = sqrt.(max.(abs.(diag(K)), 1e-20))
-        Ks = Symmetric(
-            sparse(
-                cache.I, cache.J, cache.vals ./ s[cache.I] ./ s[cache.J], cache.N, cache.N
-            ),
-        )
+        s = Vector(sqrt.(max.(abs.(diag(K)), 1e-20)))
+        Ks = _scaled_kkt_csc(cache, s)
         F = cache.F
         okf = try
             LDLFactorizations.ldl_factorize!(Ks, F)

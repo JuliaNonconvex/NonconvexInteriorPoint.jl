@@ -688,12 +688,8 @@ function solve_slacked_kkt_sparse!(
         # path: the unscaled pivots span ~1e-8 (δc) to ~1e10 (the barrier
         # curvature), which would trigger the factorization's pivot
         # regularization and mangle the equality-multiplier directions
-        s = sqrt.(max.(abs.(diag(K)), 1e-20))
-        Ks = Symmetric(
-            sparse(
-                cache.I, cache.J, cache.vals ./ s[cache.I] ./ s[cache.J], cache.N, cache.N
-            ),
-        )
+        s = Vector(sqrt.(max.(abs.(diag(K)), 1e-20)))
+        Ks = _scaled_kkt_csc(cache, s)
         F = cache.F
         okf = try
             LDLFactorizations.ldl_factorize!(Ks, F)

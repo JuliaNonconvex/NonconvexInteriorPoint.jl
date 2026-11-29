@@ -696,7 +696,7 @@ function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
         # applications per Newton step (each an evaluator Hessian product),
         # which dominates the stage cost on small models.
         if m.jump !== nothing && m.n > 512
-            Hs = _jump_violation_hessian_sparse!(m, x)
+            Hs = _jump_violation_hessian_sparse!(m, x, wstage)
             for retry in 1:7
                 okd = try
                     F = cholesky(Symmetric(Hs) + δ * I)
@@ -713,7 +713,7 @@ function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
             end
         end
         if m.jump !== nothing && m.n <= 512
-            Hd = _jump_violation_hessian!(Matrix{Float64}(undef, m.n, m.n), m, x)
+            Hd = _jump_violation_hessian!(Matrix{Float64}(undef, m.n, m.n), m, x, wstage)
             for retry in 1:7
                 okd = try
                     F = cholesky!(Symmetric(Hd) + δ * I)

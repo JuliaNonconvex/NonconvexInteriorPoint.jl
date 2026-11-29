@@ -613,7 +613,7 @@ end
 # sparse rank-one terms of the active rows and the bound diagonals — the
 # dense assembly's rank-one loop is O(m·n²) and dominates the stage cost
 # on larger models.
-function _jump_violation_hessian_sparse!(m::IPMModel, x::AbstractVector)
+function _jump_violation_hessian_sparse!(m::IPMModel, x::AbstractVector, w::Float64=0.0)
     jm = m.jump
     ε = 1e-2
     n = m.n
@@ -633,7 +633,7 @@ function _jump_violation_hessian_sparse!(m::IPMModel, x::AbstractVector)
         active[i] = true
     end
     hvals = zeros(length(jm.hess_rows))
-    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, 0.0, mu_w)
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, w, mu_w)
     entries = Dict{Tuple{Int,Int},Float64}()
     @inbounds for k in eachindex(jm.hess_rows)
         a, b = jm.hess_rows[k], jm.hess_cols[k]
@@ -684,7 +684,9 @@ end
 # constraint Hessians) plus the rank-one terms of the active rows and the
 # bound-violation diagonals. Assembling it column-by-column through the
 # Hessian product would cost one evaluator Hessian per column.
-function _jump_violation_hessian!(H::AbstractMatrix, m::IPMModel, x::AbstractVector)
+function _jump_violation_hessian!(
+    H::AbstractMatrix, m::IPMModel, x::AbstractVector, w::Float64=0.0
+)
     jm = m.jump
     ε = 1e-2
     n = m.n
@@ -704,7 +706,7 @@ function _jump_violation_hessian!(H::AbstractMatrix, m::IPMModel, x::AbstractVec
         active[i] = true
     end
     hvals = zeros(length(jm.hess_rows))
-    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, 0.0, mu_w)
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, w, mu_w)
     fill!(H, 0.0)
     @inbounds for k in eachindex(jm.hess_rows)
         i, j = jm.hess_rows[k], jm.hess_cols[k]
