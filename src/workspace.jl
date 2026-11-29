@@ -667,7 +667,13 @@ end
 function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
     opts.feasibility_max_iter > 0 || return nothing
     _strictly_feasible_zone(m, x) && return nothing
-    f! = z -> _violation_objective(m, z)
+    # a weak objective pull on the violation minimization: the pure
+    # violation measure can land in a poor feasible basin (the stage IS the
+    # basin-chooser for infeasible starts); the weight is small enough to
+    # leave the feasibility dynamics intact
+    wstage = 1e-8
+    fθ = z -> _violation_objective(m, z)
+    f! = z -> fθ(z) + wstage * (m.obj === nothing ? 0.0 : Float64(m.obj(z)))
     xt = similar(x)
     g = similar(x)
     dx = similar(x)
@@ -675,7 +681,7 @@ function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
     for iter in 1:opts.feasibility_max_iter
         m.counter[] += 1 + length(m.nlineqs) + length(m.nleqs)
         if m.jump !== nothing
-            _jump_violation_gradient!(g, m, x)
+            _jump_stage_gradient!(g, m, x, wstage)
         else
             _, gr = value_gradient(f!, x)
             gr === nothing && return nothing
@@ -776,8 +782,13 @@ function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
         # stage solve and stop at 1e-6 (deep enough for the 1e-6 strict
         # zone, and the empirically stable setting for their barrier
         # trajectories); the generic AD-traced stage keeps the tighter
-        # 1e-12 polish of the historical behavior
-        f!(x) <= (m.jump !== nothing ? 1e-6 : 1e-12) && return nothing
+        # 1e-12 polish of the historical behavior. The fixed-variable pins
+        # are exact equalities (no margin): a loose stop leaves them off
+        # the pin by ~1e-3, which the barrier cannot recover from.
+        if fθ(x) <= (m.jump !== nothing ? 1e-6 : 1e-12) &&
+            (m.linAeq === nothing || maximum(abs, m.linAeq * x .- m.linbeq) <= 1e-8)
+            return nothing
+        end
     end
     return nothing
 end

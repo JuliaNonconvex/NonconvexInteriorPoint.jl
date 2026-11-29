@@ -547,6 +547,23 @@ function _jump_jteq_λ!(
     return r
 end
 
+# The stage's objective-weighted violation: a weak pull toward the lower
+# objectives biases the restoration into the better feasible basin (the
+# pure violation minimization can land in a poor local optimum's basin,
+# e.g. the 117k case118 point where Ipopt's interleaved restoration finds
+# the 97k basin).
+function _jump_stage_gradient!(
+    g::AbstractVector, m::IPMModel, x::AbstractVector, w::Float64
+)
+    _jump_violation_gradient!(g, m, x)
+    if w != 0.0 && m.obj !== nothing
+        gobj = similar(g)
+        NonconvexCore.jump_objective_gradient!(m.jump, gobj, x)
+        g .+= w .* gobj
+    end
+    return g
+end
+
 # Gradient of the feasibility-stage violation objective for a
 # JuMP-converted model: J'·a with a = max(cᵢ + ε, 0) on the inequality rows
 # and cᵢ on the equality rows, plus the bound-violation terms.
