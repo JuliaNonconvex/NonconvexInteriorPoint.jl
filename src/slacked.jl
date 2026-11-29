@@ -796,6 +796,8 @@ function _slacked_bound_step(
     s::AbstractVector,
     dx::AbstractVector,
     ds::AbstractVector,
+    dlamI::AbstractVector,
+    lamI::AbstractVector,
     m::IPMModel,
     opts::IPMOptions,
     mu::Float64,
@@ -812,13 +814,82 @@ function _slacked_bound_step(
     @inbounds for i in eachindex(s)
         ds[i] < -1e-16 && (αmax = min(αmax, -s[i] / ds[i]))
     end
-    α = opts.tau * αmax
+    τ = opts.tau
+    α = τ * αmax
     return α < 0.0 ? 0.0 : min(α, 1.0)
 end
 
 # ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
+
+# Least-squares multiplier initialization (the Uno/Ipopt form,
+# EQPSolver::compute_least_squares_multipliers): the duals minimizing
+# ‖∇f + J'λ‖², solved through the augmented system [I, J'; J, -δ] — the
+# identity (1,1) block, no Hessian. The normal-equations form J J' is
+# rank-deficient whenever the constraints outnumber the variables, so the
+# (2,2) block carries the dual regularization δ = 1e-8
+# (least_squares_dual_regularization) when n < m (the structurally singular
+# case); a δ = 0 factorization that turns out singular is retried with δ.
+# The multipliers are accepted only when ‖λ‖∞ ≤ 1e3
+# (least_square_multiplier_max_norm) — on wide rank-deficient Jacobians
+# (the OPF cases) the duals blow up and are rejected, keeping the barrier
+# centering init λI = μ/s (the same net behavior as Uno). The slacked-ineq
+# multipliers are then bracketed by the κ_Σ reset (Ipopt Eq. 16,
+# barrier_k_sigma = 1e10), which enforces their positivity.
+const _LSQ_MAX_NORM = 1e3
+const _LSQ_DUAL_REG = 1e-8
+const _K_SIGMA = 1e10
+
+function _lsq_multipliers!(st::SlackedState, m::IPMModel)
+    n, mE, mI = st.n, st.mE, st.mI
+    mcon = mE + mI
+    n + mcon > 2500 && return st # the dense init solve is not worth it (and m > n there: the reject is near-certain)
+    mcon == 0 && return st
+    assemble_slacked_jacobian!(st, m)
+    gf = zeros(n)
+    _objective_gradient(m, st.x, gf)
+    J = st.J
+    λ = try
+        _lsq_augmented_solve(J, gf, n < mcon ? _LSQ_DUAL_REG : 0.0)
+    catch err
+        if err isa LinearAlgebra.SingularException
+            _lsq_augmented_solve(J, gf, _LSQ_DUAL_REG)
+        else
+            rethrow()
+        end
+    end
+    isfinite(maximum(abs, λ; init = 0.0)) || return st
+    maximum(abs, λ; init = 0.0) <= _LSQ_MAX_NORM || return st
+    # accepted: the constraint duals warm-start the stationarity; the λI
+    # (the barrier centering partners) are kept positive by the κ_Σ bracket
+    copyto!(st.lamE, view(λ, 1:mE))
+    @inbounds for i in 1:mI
+        coef = st.mu / st.s[i]
+        st.lamI[i] = clamp(λ[mE + i], coef / _K_SIGMA, _K_SIGMA * coef)
+    end
+    return st
+end
+
+# solve [I, J'; J, -δ][y; λ] = [-∇f; 0]: the augmented form of the
+# least-squares dual problem min ‖∇f + J'λ‖² (the f + λ'c convention)
+function _lsq_augmented_solve(J::AbstractMatrix, gf::AbstractVector, δ::Float64)
+    n, m = size(J, 2), size(J, 1)
+    K = zeros(n + m, n + m)
+    @inbounds for i in 1:n
+        K[i, i] = 1.0
+    end
+    @inbounds for i in 1:m
+        for j in 1:n
+            K[n + i, j] = J[i, j]
+            K[j, n + i] = J[i, j]
+        end
+        K[n + i, n + i] = -δ
+    end
+    rhs = vcat(-gf, zeros(m))
+    sol = K \ rhs
+    return view(sol, (n + 1):(n + m))
+end
 
 function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     n = m.n
@@ -851,6 +922,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     @inbounds for i in 1:mI
         st.lamI[i] = mu / s[i]
     end
+    _lsq_multipliers!(st, m)
     xt = similar(x)
     stt = similar(s)
     nstall = 0
@@ -1014,7 +1086,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         end
 
         # --- backtracking on the exact-penalty merit ---
-        α = _slacked_bound_step(st.x, st.s, dx, ds, m, opts, st.mu)
+        α = _slacked_bound_step(st.x, st.s, dx, ds, dlamI, st.lamI, m, opts, st.mu)
         φ0 = slacked_merit(m, st, st.x, st.s, opts; ν=ν)
         accepted = false
         while α > 1e-14
