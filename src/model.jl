@@ -77,6 +77,11 @@ mutable struct IPMModel
     jump_obj::Bool
     n_jump_ineq::Int
     n_jump_eq::Int
+    # cached sparse-KKT structures (pattern + symbolic LDL factorization),
+    # built lazily on the first sparse solve — one for the primal-barrier
+    # layout and one for the slacked layout (the patterns differ)
+    kkt_cache::Any
+    slacked_kkt_cache::Any
 end
 
 mE(m::IPMModel) = n_eq_nl(m) + n_eq_lin(m)
@@ -539,6 +544,8 @@ function build_ipm_model(m::AbstractModel, opts::IPMOptions)
         jump_obj,
         n_jump_ineq,
         n_jump_eq,
+        nothing,
+        nothing,
     )
 end
 

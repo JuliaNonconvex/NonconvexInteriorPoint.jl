@@ -33,6 +33,7 @@ using NonconvexCore:
 import NonconvexCore: Workspace, optimize!
 using LinearAlgebra
 using SparseArrays
+using LDLFactorizations: LDLFactorizations
 using Random
 using Zygote: Zygote
 using Krylov: Krylov

@@ -354,7 +354,11 @@ function _newton_barrier_step!(
     # --- KKT solve ---
     fill_rhs!(st, m, st.gf)
     ok = if mode === :direct
-        solve_kkt_dense!(st, m, opts)
+        if m.jump !== nothing && st.n + st.mE > 600
+            solve_kkt_sparse!(st, m, opts) || solve_kkt_dense!(st, m, opts)
+        else
+            solve_kkt_dense!(st, m, opts)
+        end
     else
         solve_kkt_krylov!(st, m, opts) || solve_kkt_dense!(st, m, opts)
     end
@@ -685,6 +689,23 @@ function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
         # regularized system directly — MINRES needs hundreds of operator
         # applications per Newton step (each an evaluator Hessian product),
         # which dominates the stage cost on small models.
+        if m.jump !== nothing && m.n > 512
+            Hs = _jump_violation_hessian_sparse!(m, x)
+            for retry in 1:7
+                okd = try
+                    F = cholesky(Symmetric(Hs) + δ * I)
+                    ldiv!(dx, F, .-g)
+                    true
+                catch
+                    false
+                end
+                if okd
+                    solved = true
+                    break
+                end
+                δ *= 100.0
+            end
+        end
         if m.jump !== nothing && m.n <= 512
             Hd = _jump_violation_hessian!(Matrix{Float64}(undef, m.n, m.n), m, x)
             for retry in 1:7

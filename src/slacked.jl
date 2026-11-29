@@ -479,6 +479,7 @@ function _slacked_sigma_x(st::SlackedState, m::IPMModel, opts::IPMOptions)
     σ = similar(st.x)
     t = opts.barrier.box_type
     @inbounds for i in 1:st.n
+        m.fixed_bounds[i] && (σ[i]=0.0; continue) # pinned by an equality row
         σ[i] =
             (
                 if opts.barrier.box && isfinite(m.xl[i])
@@ -559,6 +560,151 @@ function assemble_slacked_kkt!(
         st.rhs[n + mE + i] = -st.cI[i] + (st.s[i]^2 * st.lamI[i] / st.mu - 2 * st.s[i])
     end
     return nothing
+end
+
+# Cached sparse slacked-KKT structure: the pattern is static (the
+# slacked-lagrangian Hessian structure, the slacked Jacobian structure,
+# the σx and Σ diagonals); the symbolic LDL factorization is built once.
+function _slacked_sparse_cache(m::IPMModel, st::SlackedState)
+    jm = m.jump
+    n, mE, mI = st.n, st.mE, st.mI
+    N = n + mE + mI
+    entries = Dict{Tuple{Int,Int},Nothing}()
+    for k in eachindex(jm.hess_rows)
+        a, b = jm.hess_rows[k], jm.hess_cols[k]
+        entries[(a, b)] = nothing
+        a != b && (entries[(b, a)] = nothing)
+    end
+    for i in 1:n
+        entries[(i, i)] = nothing
+    end
+    # the slacked Jacobian rows: the non-barriered ineq rows then the eq
+    # rows (the λ layout [λE; λI] with the slacked rows last)
+    Jsl = _jump_slacked_jacobian_sparse(m, st.x)
+    for c in 1:size(Jsl, 2)
+        for k in nzrange(Jsl, c)
+            r = Jsl.rowval[k]
+            entries[(n + r, c)] = nothing
+            entries[(c, n + r)] = nothing
+        end
+    end
+    for i in 1:(mE + mI)
+        entries[(n + i, n + i)] = nothing
+    end
+    I = Int[]
+    J = Int[]
+    for ij in keys(entries)
+        push!(I, ij[1])
+        push!(J, ij[2])
+    end
+    perm = sortperm(collect(1:length(I)); by=k -> (J[k], I[k]))
+    I .= I[perm]
+    J .= J[perm]
+    pos = Dict{Tuple{Int,Int},Int}()
+    for k in eachindex(I)
+        pos[(I[k], J[k])] = k
+    end
+    F = LDLFactorizations.ldl(Symmetric(sparse(I, J, ones(length(I)), N, N)))
+    return SparseKKTCache(I, J, pos, F, zeros(length(I)), N)
+end
+
+# The sparse slacked Jacobian: the slacked ineq rows (non-barriered) then
+# the equality rows, in the λ = [λE; λI] split order the dense path uses.
+# The sparse slacked Jacobian in the dense λ layout [equality rows; linear
+# pins; slacked ineq rows], matching st.cE/st.cI and the λE/λI block split.
+function _jump_slacked_jacobian_sparse(m::IPMModel, x::AbstractVector)
+    jm = m.jump
+    J = NonconvexCore.jump_jacobian(jm, x)
+    rowsbar = ineq_barrier_rows(m)
+    rows = [i for i in 1:jm.nineq if !rowsbar[i]]
+    parts = SparseMatrixCSC{Float64,Int}[]
+    push!(parts, J[(jm.nineq + 1):end, :])
+    if m.linAeq !== nothing
+        push!(parts, m.linAeq)
+    end
+    isempty(rows) || push!(parts, J[rows, :])
+    return isempty(parts) ? spzeros(0, m.n) : reduce(vcat, parts)
+end
+
+function _fill_slacked_kkt_sparse!(
+    cache::SparseKKTCache,
+    m::IPMModel,
+    st::SlackedState,
+    opts::IPMOptions,
+    δw::Float64,
+    δc::Float64,
+)
+    jm = m.jump
+    n, mE, mI = st.n, st.mE, st.mI
+    fill!(cache.vals, 0.0)
+    v = cache.vals
+    pos = cache.pos
+    w = _jump_slacked_weights(m, st.lamE, st.lamI)
+    hvals = zeros(length(jm.hess_rows))
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, st.x, m.jump_obj ? 1.0 : 0.0, w)
+    @inbounds for k in eachindex(jm.hess_rows)
+        a, b = jm.hess_rows[k], jm.hess_cols[k]
+        v[pos[(a, b)]] += hvals[k]
+        a != b && (v[pos[(b, a)]] += hvals[k])
+    end
+    σx = _slacked_sigma_x(st, m, opts)
+    @inbounds for i in 1:n
+        v[pos[(i, i)]] += σx[i] + δw
+    end
+    Jsl = _jump_slacked_jacobian_sparse(m, st.x)
+    @inbounds for c in 1:size(Jsl, 2)
+        for k in nzrange(Jsl, c)
+            r = Jsl.rowval[k]
+            v[pos[(n + r, c)]] += Jsl.nzval[k]
+            v[pos[(c, n + r)]] += Jsl.nzval[k]
+        end
+    end
+    # (2,2): -δc on the eq rows, -δc - s²/μ on the slacked rows
+    @inbounds for i in 1:mE
+        v[pos[(n + i, n + i)]] -= δc
+    end
+    @inbounds for i in 1:mI
+        v[pos[(n + mE + i, n + mE + i)]] -= δc + st.s[i]^2 / st.mu
+    end
+    return sparse(cache.I, cache.J, cache.vals, cache.N, cache.N)
+end
+
+function solve_slacked_kkt_sparse!(
+    st::SlackedState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8
+)
+    n = st.n
+    δc = δc0
+    δw = 1e-10
+    cache = if m.slacked_kkt_cache === nothing
+        c = _slacked_sparse_cache(m, st)
+        m.slacked_kkt_cache = c
+        c
+    else
+        m.slacked_kkt_cache::SparseKKTCache
+    end
+    for trial in 1:14
+        K = _fill_slacked_kkt_sparse!(cache, m, st, opts, δw, δc)
+        F = cache.F
+        okf = try
+            LDLFactorizations.ldl_factorize!(Symmetric(K), F)
+            true
+        catch
+            false
+        end
+        if okf
+            D = F.D
+            dmax = maximum(abs, D)
+            npos = count(>(1e-12 * dmax), D)
+            nneg = count(<(-1e-12 * dmax), D)
+            if npos == n && npos + nneg == size(K, 1)
+                st.sol .= F \ copy(st.rhs)
+                return true
+            end
+        end
+        δc *= 10.0
+        δw = max(δw * 100.0, 1e-4)
+    end
+    return false
 end
 
 function solve_slacked_kkt_dense!(
@@ -779,7 +925,16 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
 
         # --- KKT solve ---
         assemble_slacked_kkt!(st, m, opts, 0.0, 1e-8)
-        ok = mode === :direct ? solve_slacked_kkt_dense!(st, m, opts) : true
+        ok = if mode === :direct
+            if m.jump !== nothing && n + mE + mI > 600
+                solve_slacked_kkt_sparse!(st, m, opts) ||
+                    solve_slacked_kkt_dense!(st, m, opts)
+            else
+                solve_slacked_kkt_dense!(st, m, opts)
+            end
+        else
+            true
+        end
         if mode === :krylov
             op = SlackedKKTOp(m, st, opts, 1e-10, 1e-8)
             prec = if n + mE + mI <= 1500

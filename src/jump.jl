@@ -591,6 +591,77 @@ function _jump_violation_gradient!(g::AbstractVector, m::IPMModel, x::AbstractVe
     return g
 end
 
+# Sparse Hessian of the feasibility-stage violation objective for a
+# JuMP-converted model: the evaluator's sparse weighted Hessian plus the
+# sparse rank-one terms of the active rows and the bound diagonals — the
+# dense assembly's rank-one loop is O(m·n²) and dominates the stage cost
+# on larger models.
+function _jump_violation_hessian_sparse!(m::IPMModel, x::AbstractVector)
+    jm = m.jump
+    ε = 1e-2
+    n = m.n
+    nineq, neq = jm.nineq, jm.neq
+    gvals = zeros(nineq + neq)
+    NonconvexCore.jump_constraint_values!(jm, gvals, x)
+    mu_w = zeros(nineq + neq)
+    active = zeros(Bool, nineq + neq)
+    @inbounds for i in 1:nineq
+        if gvals[i] + ε > 0
+            mu_w[i] = gvals[i] + ε
+            active[i] = true
+        end
+    end
+    @inbounds for i in (nineq + 1):(nineq + neq)
+        mu_w[i] = gvals[i]
+        active[i] = true
+    end
+    hvals = zeros(length(jm.hess_rows))
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, 0.0, mu_w)
+    entries = Dict{Tuple{Int,Int},Float64}()
+    @inbounds for k in eachindex(jm.hess_rows)
+        a, b = jm.hess_rows[k], jm.hess_cols[k]
+        entries[(a, b)] = get(entries, (a, b), 0.0) + hvals[k]
+        a != b && (entries[(b, a)] = get(entries, (b, a), 0.0) + hvals[k])
+    end
+    J = NonconvexCore.jump_jacobian(jm, x)
+    Jt = SparseMatrixCSC(J')
+    @inbounds for i in 1:(nineq + neq)
+        active[i] || continue
+        rng = nzrange(Jt, i)
+        for ia in rng
+            a = Jt.rowval[ia]
+            va = Jt.nzval[ia]
+            for ib in rng
+                b = Jt.rowval[ib]
+                entries[(a, b)] = get(entries, (a, b), 0.0) + va * Jt.nzval[ib]
+            end
+        end
+    end
+    if m.linAeq !== nothing
+        A = Matrix(m.linAeq)
+        for r in 1:size(A, 1), a in 1:n, b in 1:n
+            A[r, a] != 0 &&
+                A[r, b] != 0 &&
+                (entries[(a, b)] = get(entries, (a, b), 0.0) + A[r, a] * A[r, b])
+        end
+    end
+    @inbounds for i in 1:n
+        if (isfinite(m.xl[i]) && x[i] < m.xl[i] + ε) ||
+            (isfinite(m.xu[i]) && x[i] > m.xu[i] - ε)
+            entries[(i, i)] = get(entries, (i, i), 0.0) + 1.0
+        end
+    end
+    I = Int[]
+    Jcol = Int[]
+    V = Float64[]
+    for (ij, val) in entries
+        push!(I, ij[1])
+        push!(Jcol, ij[2])
+        push!(V, val)
+    end
+    return sparse(I, Jcol, V, n, n)
+end
+
 # Dense Hessian of the feasibility-stage violation objective for a
 # JuMP-converted model: one evaluator Lagrangian-Hessian pass (the weighted
 # constraint Hessians) plus the rank-one terms of the active rows and the

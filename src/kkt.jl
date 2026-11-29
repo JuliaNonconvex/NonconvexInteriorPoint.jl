@@ -689,6 +689,298 @@ function _scaled_eigen_kkt_solve!(st, n::Int)
     return true
 end
 
+# Cached sparse-KKT structure for JuMP-converted models: the KKT sparsity
+# pattern is static (the evaluator's Hessian/Jacobian structures, the union
+# of all rank-one curvature pairs, the bound and regularization diagonals),
+# so the sorted pattern, the position index, the value buffer and the
+# symbolic LDL factorization are built once and the per-step work is a
+# positional value fill plus the numeric factorization.
+mutable struct SparseKKTCache
+    I::Vector{Int}
+    J::Vector{Int}
+    pos::Dict{Tuple{Int,Int},Int}
+    F::Any # LDLFactorizations.LDLFactorization
+    vals::Vector{Float64}
+    N::Int
+end
+
+function _sparse_kkt_cache(m::IPMModel, st::IPMState)
+    jm = m.jump
+    n, mE = st.n, st.mE
+    N = n + mE
+    entries = Dict{Tuple{Int,Int},Nothing}()
+    for k in eachindex(jm.hess_rows)
+        a, b = jm.hess_rows[k], jm.hess_cols[k]
+        entries[(a, b)] = nothing
+        a != b && (entries[(b, a)] = nothing)
+    end
+    Jsp = NonconvexCore.jump_jacobian(jm, st.x)
+    Jt = SparseMatrixCSC(Jsp')
+    for i in 1:jm.nineq
+        rng = nzrange(Jt, i)
+        for ia in rng
+            a = Jt.rowval[ia]
+            for ib in rng
+                entries[(a, Jt.rowval[ib])] = nothing
+            end
+        end
+    end
+    for i in 1:n
+        entries[(i, i)] = nothing
+    end
+    Jeq = Jsp[(jm.nineq + 1):end, :]
+    for c in 1:size(Jeq, 2)
+        for k in nzrange(Jeq, c)
+            r = Jeq.rowval[k]
+            entries[(n + r, c)] = nothing
+            entries[(c, n + r)] = nothing
+        end
+    end
+    if m.linAeq !== nothing
+        A = m.linAeq
+        rowoff = n + size(Jeq, 1)
+        for c in 1:size(A, 2)
+            for k in nzrange(A, c)
+                r = A.rowval[k]
+                entries[(rowoff + r, c)] = nothing
+                entries[(c, rowoff + r)] = nothing
+            end
+        end
+    end
+    for i in 1:mE
+        entries[(n + i, n + i)] = nothing
+    end
+    I = Int[]
+    J = Int[]
+    for ij in keys(entries)
+        push!(I, ij[1])
+        push!(J, ij[2])
+    end
+    perm = sortperm(collect(1:length(I)); by=k -> (J[k], I[k]))
+    I .= I[perm]
+    J .= J[perm]
+    pos = Dict{Tuple{Int,Int},Int}()
+    for k in eachindex(I)
+        pos[(I[k], J[k])] = k
+    end
+    F = LDLFactorizations.ldl(Symmetric(sparse(I, J, ones(length(I)), N, N)))
+    return SparseKKTCache(I, J, pos, F, zeros(length(I)), N)
+end
+
+# Sparse KKT assembly and solve for JuMP-converted models (the Jacobian
+# and the barrier Hessian come from the evaluator's sparse structures; the
+# rank-one curvature terms are outer products of sparse Jacobian rows, so
+# the whole KKT stays sparse). The LDLᵀ factorization (LDLFactorizations)
+# reports the inertia from the D pivots, driving the δw/δc regularization
+# the same way the dense scaled-eigen path does.
+function _fill_kkt_sparse!(
+    cache::SparseKKTCache,
+    m::IPMModel,
+    st::IPMState,
+    opts::IPMOptions,
+    δw::Float64,
+    δc::Float64,
+)
+    jm = m.jump
+    n, mE = st.n, st.mE
+    fill!(cache.vals, 0.0)
+    v = cache.vals
+    pos = cache.pos
+    sel = opts.barrier
+    mu_w = zeros(jm.nineq + jm.neq)
+    r1_w = zeros(jm.nineq + jm.neq)
+    gvals = zeros(jm.nineq + jm.neq)
+    _jump_barrier_weights!(mu_w, r1_w, gvals, m, st.x, st.mu, opts)
+    hvals = zeros(length(jm.hess_rows))
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, st.x, m.jump_obj ? 1.0 : 0.0, mu_w)
+    @inbounds for k in eachindex(jm.hess_rows)
+        a, b = jm.hess_rows[k], jm.hess_cols[k]
+        v[pos[(a, b)]] += hvals[k]
+        a != b && (v[pos[(b, a)]] += hvals[k])
+    end
+    Jsp = NonconvexCore.jump_jacobian(jm, st.x)
+    Jt = SparseMatrixCSC(Jsp')
+    @inbounds for i in 1:jm.nineq
+        r1_w[i] == 0.0 && continue
+        rng = nzrange(Jt, i)
+        for ia in rng
+            a = Jt.rowval[ia]
+            va = Jt.nzval[ia]
+            for ib in rng
+                v[pos[(a, Jt.rowval[ib])]] += r1_w[i] * va * Jt.nzval[ib]
+            end
+        end
+    end
+    ε = 1e-6
+    strict_b =
+        m.strict[] || all(
+            i ->
+                m.fixed_bounds[i] || (
+                    (!isfinite(m.xl[i]) || st.x[i] - m.xl[i] > ε) &&
+                    (!isfinite(m.xu[i]) || m.xu[i] - st.x[i] > ε)
+                ),
+            1:n,
+        )
+    @inbounds for i in 1:n
+        v[pos[(i, i)]] += _jump_bound_curvature(m, st.x, i, st.mu, opts, strict_b) + δw
+    end
+    Jeq = Jsp[(jm.nineq + 1):end, :]
+    @inbounds for c in 1:size(Jeq, 2)
+        for k in nzrange(Jeq, c)
+            r = Jeq.rowval[k]
+            v[pos[(n + r, c)]] += Jeq.nzval[k]
+            v[pos[(c, n + r)]] += Jeq.nzval[k]
+        end
+    end
+    if m.linAeq !== nothing
+        A = m.linAeq
+        rowoff = n + size(Jeq, 1)
+        @inbounds for c in 1:size(A, 2)
+            for k in nzrange(A, c)
+                r = A.rowval[k]
+                v[pos[(rowoff + r, c)]] += A.nzval[k]
+                v[pos[(c, rowoff + r)]] += A.nzval[k]
+            end
+        end
+    end
+    @inbounds for i in 1:mE
+        v[pos[(n + i, n + i)]] -= δc
+    end
+    return sparse(cache.I, cache.J, cache.vals, cache.N, cache.N)
+end
+
+function assemble_kkt_sparse!(
+    m::IPMModel, st::IPMState, opts::IPMOptions, δw::Float64, δc::Float64
+)
+    jm = m.jump
+    n, mE = st.n, st.mE
+    sel = opts.barrier
+    mu_w = zeros(jm.nineq + jm.neq)
+    r1_w = zeros(jm.nineq + jm.neq)
+    gvals = zeros(jm.nineq + jm.neq)
+    _jump_barrier_weights!(mu_w, r1_w, gvals, m, st.x, st.mu, opts)
+    hvals = zeros(length(jm.hess_rows))
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, st.x, m.jump_obj ? 1.0 : 0.0, mu_w)
+    # (1,1) entries: the sparse barrier Hessian + the sparse rank-one terms
+    # + the bound diagonals + δw
+    I = Int[]
+    J = Int[]
+    V = Float64[]
+    @inbounds for k in eachindex(jm.hess_rows)
+        a, b = jm.hess_rows[k], jm.hess_cols[k]
+        push!(I, a)
+        push!(J, b)
+        push!(V, hvals[k])
+        a != b && (push!(I, b); push!(J, a); push!(V, hvals[k]))
+    end
+    Jsp = NonconvexCore.jump_jacobian(jm, st.x)
+    # the rank-one terms: the outer product of each active row's support
+    # (CSC is column-major; iterate the rows through the transposed view)
+    Jt = SparseMatrixCSC(Jsp')
+    @inbounds for i in 1:jm.nineq
+        r1_w[i] == 0.0 && continue
+        rng = nzrange(Jt, i)
+        for ia in rng
+            a = Jt.rowval[ia]
+            va = Jt.nzval[ia]
+            for ib in rng
+                b = Jt.rowval[ib]
+                push!(I, a)
+                push!(J, b)
+                push!(V, r1_w[i] * va * Jt.nzval[ib])
+            end
+        end
+    end
+    ε = 1e-6
+    strict_b =
+        m.strict[] || all(
+            i ->
+                m.fixed_bounds[i] || (
+                    (!isfinite(m.xl[i]) || st.x[i] - m.xl[i] > ε) &&
+                    (!isfinite(m.xu[i]) || m.xu[i] - st.x[i] > ε)
+                ),
+            1:n,
+        )
+    @inbounds for i in 1:n
+        push!(I, i)
+        push!(J, i)
+        push!(V, _jump_bound_curvature(m, st.x, i, st.mu, opts, strict_b) + δw)
+    end
+    # (1,2)/(2,1): the equality rows of the sparse Jacobian, then the
+    # fixed-variable pins (identity rows in the linear equality block)
+    Jeq = Jsp[(jm.nineq + 1):end, :]
+    @inbounds for c in 1:size(Jeq, 2)
+        for k in nzrange(Jeq, c)
+            r = Jeq.rowval[k]
+            push!(I, n + r)
+            push!(J, c)
+            push!(V, Jeq.nzval[k])
+            push!(I, c)
+            push!(J, n + r)
+            push!(V, Jeq.nzval[k])
+        end
+    end
+    if m.linAeq !== nothing
+        A = m.linAeq
+        rowoff = n + size(Jeq, 1)
+        @inbounds for c in 1:size(A, 2)
+            for k in nzrange(A, c)
+                r = A.rowval[k]
+                push!(I, rowoff + r)
+                push!(J, c)
+                push!(V, A.nzval[k])
+                push!(I, c)
+                push!(J, rowoff + r)
+                push!(V, A.nzval[k])
+            end
+        end
+    end
+    # (2,2): -δc
+    @inbounds for i in 1:mE
+        push!(I, n + i)
+        push!(J, n + i)
+        push!(V, -δc)
+    end
+    N = n + mE
+    return sparse(I, J, V, N, N)
+end
+
+function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8)
+    n = st.n
+    δc = δc0
+    δw = 1e-10
+    cache = if m.kkt_cache === nothing
+        c = _sparse_kkt_cache(m, st)
+        m.kkt_cache = c
+        c
+    else
+        m.kkt_cache::SparseKKTCache
+    end
+    for trial in 1:14
+        K = _fill_kkt_sparse!(cache, m, st, opts, δw, δc)
+        F = cache.F
+        okf = try
+            LDLFactorizations.ldl_factorize!(Symmetric(K), F)
+            true
+        catch
+            false
+        end
+        if okf
+            D = F.D
+            dmax = maximum(abs, D)
+            npos = count(>(1e-12 * dmax), D)
+            nneg = count(<(-1e-12 * dmax), D)
+            if npos == n && npos + nneg == size(K, 1)
+                st.sol .= F \ copy(st.rhs)
+                return true
+            end
+        end
+        δc *= 10.0
+        δw = max(δw * 100.0, 1e-4)
+    end
+    return false
+end
+
 function solve_kkt_dense!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8)
     n = st.n
     δc = δc0
