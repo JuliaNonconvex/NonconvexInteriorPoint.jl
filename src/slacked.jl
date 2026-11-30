@@ -703,10 +703,20 @@ function solve_slacked_kkt_sparse!(
             npos = count(>(1e-12 * dmax), D)
             nneg = count(<(-1e-12 * dmax), D)
             if npos == n && npos + nneg == size(K, 1)
-                sols = zeros(size(K, 1))
-                _ldl_truncated_solve!(sols, F, copy(st.rhs) ./ s, 1e-14)
-                st.sol .= sols ./ s
-                return true
+                # the pivot-range check (as in the dense path): the right
+                # inertia alone is not enough — a nearly singular K slips
+                # through with the null-space pivots, and the truncated
+                # solve then drops the components the direction needs
+                # (the case300 first-step failure: the stage exit leaves
+                # the rank-deficient power-flow Jacobian). Escalate the
+                # regularization instead of truncating into the noise.
+                dmin = minimum(abs, D)
+                if dmin > 1e-10 * dmax
+                    sols = zeros(size(K, 1))
+                    _ldl_truncated_solve!(sols, F, copy(st.rhs) ./ s, 1e-14)
+                    st.sol .= sols ./ s
+                    return true
+                end
             end
         end
         δc *= 10.0
