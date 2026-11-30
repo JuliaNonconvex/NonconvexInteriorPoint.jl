@@ -380,6 +380,8 @@ function _newton_barrier_step!(
 
     # --- backtracking line search on the exact-penalty merit ---
     α = _bound_step(st.x, dx, m, opts)
+    α0 = α
+    h0 = isempty(st.cE) ? 0.0 : maximum(abs, st.cE)
     # the exact-penalty weight must dominate the *next* multipliers λ + dλ,
     # not just the current ones (otherwise the Newton direction need not be
     # a merit-descent direction)
@@ -428,17 +430,89 @@ function _newton_barrier_step!(
             accepted = true
             break
         end
+        if α == α0 && mode === :direct && st.mE > 0
+            # the second-order correction (Uno's compute_second_order_directions):
+            # only for the first (full fraction-to-boundary) rejected trial
+            # whose equality residuals did not improve (the Maratos effect)
+            cE_trial, _ = _slacks(m, xt)
+            h_trial = isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial)
+            if h_trial >= h0
+                ok, αsoc = _barrier_soc!(m, st, opts, ν, φ0, dφ, α0, dx, dlam, xt, h_trial, cE_trial)
+                if ok
+                    α = αsoc
+                    accepted = true
+                    break
+                end
+            end
+        end
         α *= 0.5
     end
     accepted || return (:fail, dual_inf, primal_inf)
     st.x .= st.x .+ α .* dx
     st.lamE .+= α .* dlam
+    # the fraction-to-boundary can round a step exactly onto a bound once
+    # the (1-τ) slack falls below the FP resolution; move the bound outward
+    # instead of letting the barrier Hessian see a zero slack (Ipopt's
+    # AdjustVariableBounds / Uno's relax_bounds_around)
+    _relax_bounds_around!(m, st.x, st.mu)
     return (:ok, dual_inf, primal_inf)
 end
 
+# Second-order correction for the barrier path (the Uno SOC structure, as in
+# the slacked path's _slacked_soc!): the same factorization with only the
+# equality part of the right-hand side changed, r_soc = cE(x_trial) +
+# α0·cE(x_current), updated as r_soc = α_soc·r_soc + cE(x_trial_soc). The
+# SOC trial is accepted against the ORIGINAL predicted reduction α0·dφ; at
+# most 4 SOC steps, stopping when the trial's ‖cE‖∞ exceeds 0.99 × the
+# pre-SOC residual.
+function _barrier_soc!(
+    m::IPMModel,
+    st::IPMState,
+    opts::IPMOptions,
+    ν::Float64,
+    φ0::Float64,
+    dφ::Float64,
+    α0::Float64,
+    dx::AbstractVector,
+    dlam::AbstractVector,
+    xt::AbstractVector,
+    h_trial::Float64,
+    cE_trial::AbstractVector,
+)
+    n, mE = st.n, st.mE
+    rE = cE_trial .+ α0 .* st.cE
+    h_old = h_trial
+    cE_new = similar(cE_trial)
+    for _ in 1:4
+        st.rhs[(n + 1):(n + mE)] .= .-rE
+        ok = if m.jump !== nothing && n + mE > 600
+            solve_kkt_sparse!(st, m, opts) || solve_kkt_dense!(st, m, opts)
+        else
+            solve_kkt_dense!(st, m, opts)
+        end
+        ok || return false, 0.0
+        dxs = _dx(st)
+        dlams = _dlam(st)
+        αsoc = _bound_step(st.x, dxs, m, opts)
+        αsoc > 1e-14 || return false, 0.0
+        xt .= st.x .+ αsoc .* dxs
+        φ = penalty_merit(m, st, xt, opts; ν=ν)
+        if isfinite(φ) && φ <= φ0 + 1e-4 * α0 * dφ
+            dx .= dxs
+            dlam .= dlams
+            return true, αsoc
+        end
+        cE_new, _ = _slacks(m, xt)
+        h_new = isempty(cE_new) ? 0.0 : maximum(abs, cE_new)
+        h_new > 0.99 * h_old && return false, 0.0
+        rE .= αsoc .* rE .+ cE_new
+        h_old = h_new
+    end
+    return false, 0.0
+end
+
 # Residual/convergence/μ bookkeeping shared by the outer loops.
-function _outer_update!(m::IPMModel, st::IPMState, opts::IPMOptions, iter::Int, t0::Float64)
-    primal_inf = max(
+function _outer_update!(m::IPMModel, st::IPMState, opts::IPMOptions, iter::Int, t0::Float64)    primal_inf = max(
         isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
         isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
         _set_violation(m, st.x),
@@ -457,6 +531,11 @@ function _outer_update!(m::IPMModel, st::IPMState, opts::IPMOptions, iter::Int, 
     # barrier KKT error is not improving and the iterate is (nearly)
     # feasible, force the linear μ decrease instead of waiting — the
     # endgame plateaus otherwise pin μ and stall the multiplier updates.
+    # NOTE: unlike the slacked path, the stationarity is NOT scaled by the
+    # multiplier 1-norm here — the condensed barrier keeps its inequality
+    # and bound duals implicit (μ/s, μ/(x - xb)) and the implied-dual norm
+    # is unreliable at the deep μ, so the WB residual scalings
+    # (residual_scaling_threshold = 100) do not carry over to this path.
     E_mu = max(dual_inf, primal_inf)
     stagnant = st.last_E <= 1.1 * E_mu
     st.last_E = E_mu
@@ -793,6 +872,33 @@ function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
     return nothing
 end
 
+# Least-squares multiplier initialization for the barrier path (the WB
+# EQPSolver::compute_least_squares_multipliers analog): the equality
+# multipliers minimizing ‖g + J_E'λ‖², g = the barrier gradient at the
+# initial point, solved through the augmented system [I, J_E'; J_E, -δ]
+# with the dual regularization δ = 1e-8 when n < mE. Accepted only when
+# ‖λ‖∞ ≤ 1e3 (least_square_multiplier_max_norm); otherwise the zero init
+# is kept (the same reject rule as the slacked path's LSQ).
+function _lsq_equality_multipliers!(st::IPMState, m::IPMModel, opts::IPMOptions)
+    st.mE == 0 && return st
+    st.n + st.mE > 2500 && return st
+    assemble_jacobian!(st, m)
+    barrier_gradient!(st.gf, m, st.x, st.mu, opts)
+    λ = try
+        _lsq_augmented_solve(st.J, st.gf, st.n < st.mE ? _LSQ_DUAL_REG : 0.0)
+    catch err
+        if err isa LinearAlgebra.SingularException
+            _lsq_augmented_solve(st.J, st.gf, _LSQ_DUAL_REG)
+        else
+            rethrow()
+        end
+    end
+    isfinite(maximum(abs, λ; init = 0.0)) || return st
+    maximum(abs, λ; init = 0.0) <= _LSQ_MAX_NORM || return st
+    copyto!(st.lamE, λ)
+    return st
+end
+
 function _ipm_solve!(m::IPMModel, opts::IPMOptions; x0::Vector{Float64}=m.x0)
     n = m.n
     mode = _solver_mode(m, opts)
@@ -824,6 +930,7 @@ function _ipm_solve!(m::IPMModel, opts::IPMOptions; x0::Vector{Float64}=m.x0)
         _feasibility_stage!(m, x, opts)
     end
     st = IPMState(m, x, opts.mu_init)
+    _lsq_equality_multipliers!(st, m, opts)
     if opts.line_search === :filter
         # the filter ceiling is set by the initial violation: the first step
         # may not increase θ beyond ~θ(x0), so the barrier path cannot run
