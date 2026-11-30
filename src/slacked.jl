@@ -843,6 +843,85 @@ function _relax_bounds_around!(m::IPMModel, x::AbstractVector, mu::Float64)
     return nothing
 end
 
+# Second-order correction (Uno's BacktrackingLineSearch::
+# compute_second_order_directions, EQPSolver::compute_second_order_correction):
+# when the full fraction-to-boundary trial was rejected and its constraint
+# residuals did not improve (the Maratos effect), solve the SAME
+# factorization with only the constraint part of the right-hand side changed.
+# r_soc = c(x_trial) + α0·c(x_current) (initialize_second_order_corrections),
+# updated after each rejected SOC trial as r_soc = α_soc·r_soc + c(x_trial_soc)
+# (update_second_order_corrections). The SOC trial is accepted against the
+# ORIGINAL predicted reduction α0·dφ (the Ipopt remark: the SOC corrects the
+# existing direction rather than proposing a new one). At most
+# SOC_max_iterations = 4 SOC steps; the loop stops when the trial's
+# infeasibility exceeds 0.99 × the pre-SOC infeasibility
+# (SOC_infeasibility_fraction). On success the SOC direction and its bound
+# step length are copied into dx/ds/dlam and (true, α_soc) returned.
+function _slacked_soc!(
+    st::SlackedState,
+    m::IPMModel,
+    opts::IPMOptions,
+    ν::Float64,
+    φ0::Float64,
+    dφ::Float64,
+    α0::Float64,
+    dx::AbstractVector,
+    ds::AbstractVector,
+    dlam::AbstractVector,
+    xt::AbstractVector,
+    stt::AbstractVector,
+    h_trial::Float64,
+    cE_trial::AbstractVector,
+    cI_trial::AbstractVector,
+)
+    n, mE, mI = st.n, st.mE, st.mI
+    rE = cE_trial .+ α0 .* st.cE
+    rI = (cI_trial .+ stt) .+ α0 .* (st.cI .+ st.s)
+    h_old = h_trial
+    cE_new = similar(cE_trial)
+    cI_new = similar(cI_trial)
+    for _ in 1:4
+        # the SOC RHS: the primal part is reused from the main solve, only
+        # the constraint part changes (the centering terms stay)
+        st.rhs[(n + 1):(n + mE)] .= .-rE
+        @inbounds for i in 1:mI
+            st.rhs[n + mE + i] =
+                -rI[i] + (st.s[i]^2 * st.lamI[i] / st.mu - 2 * st.s[i])
+        end
+        ok = if m.jump !== nothing && n + mE + mI > 600
+            solve_slacked_kkt_sparse!(st, m, opts) || solve_slacked_kkt_dense!(st, m, opts)
+        else
+            solve_slacked_kkt_dense!(st, m, opts)
+        end
+        ok || return false, 0.0
+        dxs = view(st.sol, 1:n)
+        dlams = view(st.sol, (n + 1):(n + mE + mI))
+        dss = _slacked_ds(st)
+        αsoc = _slacked_bound_step(st.x, st.s, dxs, dss, m, opts, st.mu)
+        αsoc > 1e-14 || return false, 0.0
+        xt .= st.x .+ αsoc .* dxs
+        stt .= st.s .+ αsoc .* dss
+        φ = slacked_merit(m, st, xt, stt, opts; ν=ν)
+        if isfinite(φ) && φ <= φ0 + 1e-4 * α0 * dφ
+            dx .= dxs
+            ds .= dss
+            dlam .= dlams
+            return true, αsoc
+        end
+        # update: r_soc = α_soc·r_soc + c(x_trial_soc)
+        eval_slacked_cons!(cE_new, cI_new, m, xt)
+        h_new = max(
+            isempty(cE_new) ? 0.0 : maximum(abs, cE_new),
+            isempty(cI_new) ? 0.0 : maximum(abs, cI_new .+ stt; init=0.0),
+        )
+        h_new > 0.99 * h_old && return false, 0.0
+        rE .= αsoc .* rE .+ cE_new
+        rI .= αsoc .* rI .+ (cI_new .+ stt)
+        h_old = h_new
+    end
+    return false, 0.0
+end
+
 # ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
@@ -949,6 +1028,8 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     _lsq_multipliers!(st, m)
     xt = similar(x)
     stt = similar(s)
+    cE_trial = zeros(mE)
+    cI_trial = zeros(mI)
     nstall = 0
     fhist = fill(Inf, 3)
     prev_dual = Inf
@@ -1111,7 +1192,12 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
 
         # --- backtracking on the exact-penalty merit ---
         α = _slacked_bound_step(st.x, st.s, dx, ds, m, opts, st.mu)
+        α0 = α
         φ0 = slacked_merit(m, st, st.x, st.s, opts; ν=ν)
+        h0 = max(
+            isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
+            isempty(st.cI) ? 0.0 : maximum(abs, st.cI .+ st.s; init=0.0),
+        )
         accepted = false
         while α > 1e-14
             xt .= st.x .+ α .* dx
@@ -1120,6 +1206,41 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
             if isfinite(φ) && φ <= φ0 + 1e-4 * α * dφ
                 accepted = true
                 break
+            end
+            if α == α0 && mode === :direct
+                # the second-order correction (Uno's
+                # compute_second_order_directions): only for the first
+                # (full fraction-to-boundary) rejected trial whose
+                # constraint residuals did not improve (the Maratos effect)
+                eval_slacked_cons!(cE_trial, cI_trial, m, xt)
+                h_trial = max(
+                    isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
+                    isempty(cI_trial) ? 0.0 : maximum(abs, cI_trial .+ stt; init=0.0),
+                )
+                if h_trial >= h0
+                    ok, αsoc = _slacked_soc!(
+                        st,
+                        m,
+                        opts,
+                        ν,
+                        φ0,
+                        dφ,
+                        α0,
+                        dx,
+                        ds,
+                        dlam,
+                        xt,
+                        stt,
+                        h_trial,
+                        cE_trial,
+                        cI_trial,
+                    )
+                    if ok
+                        α = αsoc
+                        accepted = true
+                        break
+                    end
+                end
             end
             α *= 0.5
         end
