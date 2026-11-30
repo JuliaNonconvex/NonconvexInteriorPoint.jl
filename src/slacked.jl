@@ -944,14 +944,17 @@ const _LSQ_MAX_NORM = 1e3
 const _LSQ_DUAL_REG = 1e-8
 const _K_SIGMA = 1e10
 
-function _lsq_multipliers!(st::SlackedState, m::IPMModel)
+function _lsq_multipliers!(st::SlackedState, m::IPMModel, opts::IPMOptions)
     n, mE, mI = st.n, st.mE, st.mI
     mcon = mE + mI
     n + mcon > 2500 && return st # the dense init solve is not worth it (and m > n there: the reject is near-certain)
     mcon == 0 && return st
     assemble_slacked_jacobian!(st, m)
+    # the WB RHS is the Lagrangian gradient at the zero constraint
+    # multipliers and the current bound duals — the x-part of the barrier
+    # gradient (the x-bound barrier terms), as in the barrier path's LSQ
     gf = zeros(n)
-    _objective_gradient(m, st.x, gf)
+    slacked_barrier_gradient!(gf, m, st.x, st.s, st.mu, opts)
     J = st.J
     λ = try
         _lsq_augmented_solve(J, gf, n < mcon ? _LSQ_DUAL_REG : 0.0)
@@ -1025,7 +1028,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     @inbounds for i in 1:mI
         st.lamI[i] = mu / s[i]
     end
-    _lsq_multipliers!(st, m)
+    _lsq_multipliers!(st, m, opts)
     xt = similar(x)
     stt = similar(s)
     cE_trial = zeros(mE)
@@ -1085,7 +1088,6 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
             end
         end
         dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
-        s_dual_inf = isempty(st.lamI) ? 0.0 : maximum(abs, st.lamI .- st.mu ./ st.s)
         scale = max(1.0, isempty(st.gf) ? 0.0 : maximum(abs, st.gf))
         if st.mu <= 1e-9 && primal_inf <= opts.tol && dual_inf <= max(100 * opts.tol, 1e-4)
             return _slacked_final_result(m, st, :converged, iter, opts)
@@ -1218,6 +1220,11 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                     isempty(cI_trial) ? 0.0 : maximum(abs, cI_trial .+ stt; init=0.0),
                 )
                 if h_trial >= h0
+                    # the SOC solve overwrites st.sol (the caller's dx/dlam
+                    # are views into it): snapshot the main solution so a
+                    # failed SOC leaves the Newton direction intact for the
+                    # remaining backtracking trials
+                    sol0 = copy(st.sol)
                     ok, αsoc = _slacked_soc!(
                         st,
                         m,
@@ -1240,6 +1247,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                         accepted = true
                         break
                     end
+                    st.sol .= sol0
                 end
             end
             α *= 0.5

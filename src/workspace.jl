@@ -437,12 +437,18 @@ function _newton_barrier_step!(
             cE_trial, _ = _slacks(m, xt)
             h_trial = isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial)
             if h_trial >= h0
+                # the SOC solve overwrites st.sol (the caller's dx/dlam are
+                # views into it): snapshot the main solution so a failed SOC
+                # leaves the Newton direction intact for the remaining
+                # backtracking trials
+                sol0 = copy(st.sol)
                 ok, αsoc = _barrier_soc!(m, st, opts, ν, φ0, dφ, α0, dx, dlam, xt, h_trial, cE_trial)
                 if ok
                     α = αsoc
                     accepted = true
                     break
                 end
+                st.sol .= sol0
             end
         end
         α *= 0.5
@@ -512,7 +518,8 @@ function _barrier_soc!(
 end
 
 # Residual/convergence/μ bookkeeping shared by the outer loops.
-function _outer_update!(m::IPMModel, st::IPMState, opts::IPMOptions, iter::Int, t0::Float64)    primal_inf = max(
+function _outer_update!(m::IPMModel, st::IPMState, opts::IPMOptions, iter::Int, t0::Float64)
+    primal_inf = max(
         isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
         isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
         _set_violation(m, st.x),
