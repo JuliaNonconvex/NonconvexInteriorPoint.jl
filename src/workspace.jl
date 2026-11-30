@@ -491,10 +491,14 @@ function _barrier_soc!(
     cE_new = similar(cE_trial)
     for _ in 1:4
         st.rhs[(n + 1):(n + mE)] .= .-rE
+        # the WB "same factorization": solve the already-assembled st.K with
+        # the SOC RHS directly. NOTE: solve_kkt_dense! must NOT be used here
+        # — it re-assembles the RHS from the state and would discard the SOC
+        # right-hand side.
         ok = if m.jump !== nothing && n + mE > 600
-            solve_kkt_sparse!(st, m, opts) || solve_kkt_dense!(st, m, opts)
+            solve_kkt_sparse!(st, m, opts) || _scaled_eigen_kkt_solve!(st, n)
         else
-            solve_kkt_dense!(st, m, opts)
+            _scaled_eigen_kkt_solve!(st, n)
         end
         ok || return false, 0.0
         dxs = _dx(st)

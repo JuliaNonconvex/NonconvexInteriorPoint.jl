@@ -888,10 +888,14 @@ function _slacked_soc!(
             st.rhs[n + mE + i] =
                 -rI[i] + (st.s[i]^2 * st.lamI[i] / st.mu - 2 * st.s[i])
         end
+        # the WB "same factorization": solve the already-assembled st.K with
+        # the SOC RHS directly. NOTE: the dense solve functions must NOT be
+        # used here — they re-assemble the RHS from the state and would
+        # discard the SOC right-hand side.
         ok = if m.jump !== nothing && n + mE + mI > 600
-            solve_slacked_kkt_sparse!(st, m, opts) || solve_slacked_kkt_dense!(st, m, opts)
+            solve_slacked_kkt_sparse!(st, m, opts) || _scaled_eigen_kkt_solve!(st, n)
         else
-            solve_slacked_kkt_dense!(st, m, opts)
+            _scaled_eigen_kkt_solve!(st, n)
         end
         ok || return false, 0.0
         dxs = view(st.sol, 1:n)
