@@ -442,7 +442,9 @@ function _newton_barrier_step!(
                 # leaves the Newton direction intact for the remaining
                 # backtracking trials
                 sol0 = copy(st.sol)
-                ok, αsoc = _barrier_soc!(m, st, opts, ν, φ0, dφ, α0, dx, dlam, xt, h_trial, cE_trial)
+                ok, αsoc = _barrier_soc!(
+                    m, st, opts, ν, φ0, dφ, α0, dx, dlam, xt, h_trial, cE_trial
+                )
                 if ok
                     α = αsoc
                     accepted = true
@@ -904,8 +906,8 @@ function _lsq_equality_multipliers!(st::IPMState, m::IPMModel, opts::IPMOptions)
             rethrow()
         end
     end
-    isfinite(maximum(abs, λ; init = 0.0)) || return st
-    maximum(abs, λ; init = 0.0) <= _LSQ_MAX_NORM || return st
+    isfinite(maximum(abs, λ; init=0.0)) || return st
+    maximum(abs, λ; init=0.0) <= _LSQ_MAX_NORM || return st
     copyto!(st.lamE, λ)
     return st
 end

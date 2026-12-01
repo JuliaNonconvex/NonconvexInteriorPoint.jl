@@ -895,8 +895,7 @@ function _slacked_soc!(
         # the constraint part changes (the centering terms stay)
         st.rhs[(n + 1):(n + mE)] .= .-rE
         @inbounds for i in 1:mI
-            st.rhs[n + mE + i] =
-                -rI[i] + (st.s[i]^2 * st.lamI[i] / st.mu - 2 * st.s[i])
+            st.rhs[n + mE + i] = -rI[i] + (st.s[i]^2 * st.lamI[i] / st.mu - 2 * st.s[i])
         end
         # the WB "same factorization": solve the already-assembled st.K with
         # the SOC RHS directly. NOTE: the dense solve functions must NOT be
@@ -979,8 +978,8 @@ function _lsq_multipliers!(st::SlackedState, m::IPMModel, opts::IPMOptions)
             rethrow()
         end
     end
-    isfinite(maximum(abs, λ; init = 0.0)) || return st
-    maximum(abs, λ; init = 0.0) <= _LSQ_MAX_NORM || return st
+    isfinite(maximum(abs, λ; init=0.0)) || return st
+    maximum(abs, λ; init=0.0) <= _LSQ_MAX_NORM || return st
     # accepted: the constraint duals warm-start the stationarity; the λI
     # (the barrier centering partners) are kept positive by the κ_Σ bracket
     copyto!(st.lamE, view(λ, 1:mE))
@@ -1307,8 +1306,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         nlb = count(i -> !m.fixed_bounds[i] && isfinite(m.xl[i]), 1:m.n)
         nub = count(i -> !m.fixed_bounds[i] && isfinite(m.xu[i]), 1:m.n)
         sc_stat = max(
-            1.0,
-            (sum(abs, st.lamI) + sum(abs, st.lamE)) / (100 * (mE + mI + nlb + nub)),
+            1.0, (sum(abs, st.lamI) + sum(abs, st.lamE)) / (100 * (mE + mI + nlb + nub))
         )
         sc_comp = max(1.0, sum(abs, st.lamI) / (100 * max(mI, 1)))
         centrality = isempty(st.lamI) ? 0.0 : maximum(abs, st.lamI .* st.s .- st.mu)
