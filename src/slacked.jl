@@ -720,7 +720,12 @@ function solve_slacked_kkt_sparse!(
             end
         end
         δc *= 10.0
-        δw = max(δw * 100.0, 1e-4)
+        # the primal regularization must be able to reach the scale of the
+        # Jacobian's null-space directions (the m > n rank deficiency):
+        # the old 1e-4 cap left the pivot check failing through all the
+        # trials and fell into the dense eigen fallback (~800s per solve
+        # on case300's early phase)
+        δw = max(δw * 100.0, 1e-2)
     end
     return false
 end
@@ -824,12 +829,11 @@ function _slacked_bound_step(
     @inbounds for i in eachindex(s)
         ds[i] < -1e-16 && (αmax = min(αmax, -s[i] / ds[i]))
     end
-    # NOTE: the WB adaptive factor τ = max(τ_min, 1 - μ) goes here once the
-    # filter line search (WB gap 5) provides the feasibility pressure — with
-    # the current exact-penalty Armijo, the near-full endgame steps wander
-    # out of the feasible region after the μ-stagnation escape. The bound
-    # relaxation below already handles the on-bound rounding it introduces.
-    α = opts.tau * αmax
+    # the WB adaptive fraction factor τ = max(τ_min, 1 - μ) with
+    # barrier_tau_min = 0.99: the full Newton steps become admissible as
+    # μ → 0, enabling the quadratic local convergence in the endgame
+    τ = max(0.99, 1.0 - mu)
+    α = τ * αmax
     return α < 0.0 ? 0.0 : min(α, 1.0)
 end
 
@@ -853,6 +857,162 @@ function _relax_bounds_around!(m::IPMModel, x::AbstractVector, mu::Float64)
     return nothing
 end
 
+# The Wächter-Biegler filter state (WaechterFilterMethod): the (h, f)
+# entries, the successive-filter-rejection counter and the reset count.
+mutable struct WBFilter
+    entries::Vector{Tuple{Float64,Float64}}
+    last_rejection_due_to_filter::Bool
+    n_filter_rejections::Int
+    n_resets::Int
+end
+WBFilter() = WBFilter(Tuple{Float64,Float64}[], false, 0, 0)
+
+# WaechterFilterMethod::is_iterate_acceptable, verbatim structure: the
+# unconstrained merit (the barrier objective), the infeasibility upper
+# bound (filter_ubd = 1e2), the switching condition pred > 0.999·h² gated
+# on the small infeasibility h ≤ 1e-4·max(1, h_init), the f-type Armijo
+# (actual ≥ 1e-4·max(0, pred - 1e-9)), the h-type tests
+# (h_t < 0.999·h_i or f_t < f_i - 1e-3·h_t) with the merit-increase guard
+# (filter_merit_max_increase = 5 orders of magnitude) and the h > 0 gate.
+# The filter is augmented with the current iterate on the h-type steps
+# (!switching || !sufficient_decrease) and reset after 5 successive filter
+# rejections (max 5 resets).
+function _wb_filter_accept!(
+    F::WBFilter,
+    h_cur::Float64,
+    f_cur::Float64,
+    h_t::Float64,
+    f_t::Float64,
+    pred::Float64,
+    h_init::Float64,
+)
+    # the infeasibility upper bound
+    h_t < 0.999 * 1e2 || return :reject_ubd
+    # the actual reduction of the unconstrained merit (the roundoff
+    # protection is off by default in Uno)
+    ared = f_cur - f_t
+    small_h = h_cur <= 1e-4 * max(1.0, h_init)
+    switching = 0.0 < pred && pred > 0.999 * h_cur^2
+    suffdec = ared >= 1e-4 * max(0.0, pred - 1e-9)
+    if switching && small_h
+        # the f-type step: the Armijo on the unconstrained merit
+        F.last_rejection_due_to_filter = false
+        return suffdec ? :f_type : :reject_armijo
+    end
+    if h_cur == 0.0
+        # no h-type iterate at a feasible iterate
+        F.last_rejection_due_to_filter = false
+        return :reject_h0
+    end
+    # the h-type step: the merit-increase guard (obj_max_inc)
+    if f_cur < f_t
+        magnitude = 10.0 < abs(f_cur) ? log10(abs(f_cur)) : 1.0
+        if 5.0 + magnitude < log10(f_t - f_cur)
+            F.last_rejection_due_to_filter = false
+            return :reject_merit
+        end
+    end
+    # acceptable wrt the current iterate
+    (h_t < 0.999 * h_cur || f_t < f_cur - 1e-3 * h_t) || begin
+        F.last_rejection_due_to_filter = false
+        return :reject_current
+    end
+    # acceptable wrt every filter entry
+    for (hi, fi) in F.entries
+        (h_t < 0.999 * hi || f_t < fi - 1e-3 * h_t) || begin
+            F.last_rejection_due_to_filter = true
+            return :reject_filter
+        end
+    end
+    # accepted: the filter reset heuristic (the streak of the filter
+    # rejections) and the augmentation on the h-type steps
+    if F.n_resets < 5
+        if F.last_rejection_due_to_filter
+            F.n_filter_rejections += 1
+            if F.n_filter_rejections >= 5
+                empty!(F.entries)
+                F.n_resets += 1
+                F.n_filter_rejections = 0
+            end
+        else
+            F.n_filter_rejections = 0
+        end
+    end
+    F.last_rejection_due_to_filter = false
+    if !switching || !suffdec
+        push!(F.entries, (h_cur, f_cur))
+    end
+    return :h_type
+end
+
+# The feasibility restoration phase (the WB FeasibilityRestoration,
+# simplified): minimize the raw constraint violation from the current
+# point with the regularized Newton direction and the Armijo backtracking
+# on the violation measure, until the violation drops below the filter's
+# smallest infeasibility. Returns true when the point was moved.
+function _slacked_restoration!(m::IPMModel, st::SlackedState, opts::IPMOptions, h_ref::Float64)
+    xt = similar(st.x)
+    g = similar(st.x)
+    for _ in 1:opts.feasibility_max_iter
+        m.counter[] += 1 + length(m.nlineqs) + length(m.nleqs)
+        if m.jump !== nothing
+            _jump_violation_gradient!(g, m, st.x)
+        else
+            _, gr = value_gradient(z -> _filter_theta(m, z), st.x)
+            gr === nothing && return false
+            copyto!(g, gr)
+        end
+        solved = false
+        δ = 1e-10
+        if m.jump !== nothing && m.n <= 512
+            Hd = _jump_violation_hessian!(Matrix{Float64}(undef, m.n, m.n), m, st.x)
+            for _ in 1:7
+                okd = try
+                    F = cholesky!(Symmetric(Hd) + δ * I)
+                    ldiv!(xt, F, .-g)
+                    true
+                catch
+                    false
+                end
+                if okd
+                    solved = true
+                    break
+                end
+                δ *= 100.0
+            end
+        end
+        if !solved
+            op = ViolationHessianOp(
+                m.jump === nothing ? (z -> _filter_theta(m, z)) : m, st.x, δ, m.n
+            )
+            sol, stats = Krylov.minres(
+                op, .-g; rtol=1e-8, atol=1e-12, itmax=max(4 * m.n, 200), verbose=0
+            )
+            if stats.solved
+                copyto!(xt, sol)
+                solved = true
+            end
+        end
+        solved || return false
+        θ0 = _filter_theta(m, st.x)
+        dθ = dot(g, xt)
+        αr = 1.0
+        acceptedr = false
+        while αr > 1e-14
+            xr = st.x .+ αr .* xt
+            if _filter_theta(m, xr) <= θ0 + 1e-4 * αr * dθ
+                st.x .= xr
+                acceptedr = true
+                break
+            end
+            αr *= 0.5
+        end
+        acceptedr || return false
+        _filter_theta(m, st.x) <= 0.999 * h_ref && return true
+    end
+    return false
+end
+
 # Second-order correction (Uno's BacktrackingLineSearch::
 # compute_second_order_directions, EQPSolver::compute_second_order_correction):
 # when the full fraction-to-boundary trial was rejected and its constraint
@@ -860,20 +1020,22 @@ end
 # factorization with only the constraint part of the right-hand side changed.
 # r_soc = c(x_trial) + α0·c(x_current) (initialize_second_order_corrections),
 # updated after each rejected SOC trial as r_soc = α_soc·r_soc + c(x_trial_soc)
-# (update_second_order_corrections). The SOC trial is accepted against the
-# ORIGINAL predicted reduction α0·dφ (the Ipopt remark: the SOC corrects the
-# existing direction rather than proposing a new one). At most
-# SOC_max_iterations = 4 SOC steps; the loop stops when the trial's
-# infeasibility exceeds 0.99 × the pre-SOC infeasibility
+# (update_second_order_corrections). The SOC trial is accepted through the
+# WB filter with the ORIGINAL predicted reduction α0·pred0 (the Ipopt
+# remark: the SOC corrects the existing direction rather than proposing a
+# new one). At most SOC_max_iterations = 4 SOC steps; the loop stops when
+# the trial's infeasibility exceeds 0.99 × the pre-SOC infeasibility
 # (SOC_infeasibility_fraction). On success the SOC direction and its bound
 # step length are copied into dx/ds/dlam and (true, α_soc) returned.
 function _slacked_soc!(
     st::SlackedState,
     m::IPMModel,
     opts::IPMOptions,
-    ν::Float64,
-    φ0::Float64,
-    dφ::Float64,
+    filter::WBFilter,
+    h_cur::Float64,
+    f_cur::Float64,
+    pred::Float64,
+    h_init::Float64,
     α0::Float64,
     dx::AbstractVector,
     ds::AbstractVector,
@@ -915,23 +1077,25 @@ function _slacked_soc!(
         αsoc > 1e-14 || return false, 0.0
         xt .= st.x .+ αsoc .* dxs
         stt .= st.s .+ αsoc .* dss
-        φ = slacked_merit(m, st, xt, stt, opts; ν=ν)
-        if isfinite(φ) && φ <= φ0 + 1e-4 * α0 * dφ
-            dx .= dxs
-            ds .= dss
-            dlam .= dlams
-            return true, αsoc
+        φ = slacked_merit(m, st, xt, stt, opts; ν=0.0)
+        if isfinite(φ)
+            eval_slacked_cons!(cE_new, cI_new, m, xt)
+            h_new = max(
+                isempty(cE_new) ? 0.0 : maximum(abs, cE_new),
+                isempty(cI_new) ? 0.0 : maximum(abs, cI_new .+ stt; init=0.0),
+            )
+            dec = _wb_filter_accept!(filter, h_cur, f_cur, h_new, φ, pred, h_init)
+            if dec === :f_type || dec === :h_type
+                dx .= dxs
+                ds .= dss
+                dlam .= dlams
+                return true, αsoc
+            end
+            h_new > 0.99 * h_old && return false, 0.0
+            rE .= αsoc .* rE .+ cE_new
+            rI .= αsoc .* rI .+ (cI_new .+ stt)
+            h_old = h_new
         end
-        # update: r_soc = α_soc·r_soc + c(x_trial_soc)
-        eval_slacked_cons!(cE_new, cI_new, m, xt)
-        h_new = max(
-            isempty(cE_new) ? 0.0 : maximum(abs, cE_new),
-            isempty(cI_new) ? 0.0 : maximum(abs, cI_new .+ stt; init=0.0),
-        )
-        h_new > 0.99 * h_old && return false, 0.0
-        rE .= αsoc .* rE .+ cE_new
-        rI .= αsoc .* rI .+ (cI_new .+ stt)
-        h_old = h_new
     end
     return false, 0.0
 end
@@ -1036,20 +1200,26 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     cE0 = zeros(mE)
     cI0 = zeros(mI)
     eval_slacked_cons!(cE0, cI0, m, x)
-    s = [max(-cI0[i] + 1.0, 1.0) for i in 1:mI]
+    # the WB slack init: the slacks absorb the violations exactly and are
+    # pushed into the interior (push_variable_to_interior with
+    # barrier_push_variable_to_interior_k1 = 1e-2)
+    s = [max(-cI0[i], 1e-2) for i in 1:mI]
     mu = opts.mu_init
     st = SlackedState(m, x, s, mu)
     @inbounds for i in 1:mI
         st.lamI[i] = mu / s[i]
     end
     _lsq_multipliers!(st, m, opts)
+    h_init = max(
+        isempty(cE0) ? 0.0 : maximum(abs, cE0),
+        isempty(cI0) ? 0.0 : maximum(abs, cI0 .+ s; init=0.0),
+    )
     xt = similar(x)
     stt = similar(s)
     cE_trial = zeros(mE)
     cI_trial = zeros(mI)
-    nstall = 0
-    fhist = fill(Inf, 3)
-    prev_dual = Inf
+    filter = WBFilter()
+    prev_tiny_small_dual = false
 
     for iter in 1:opts.max_iter
         # --- evaluate ---
@@ -1102,24 +1272,23 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
             end
         end
         dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
-        scale = max(1.0, isempty(st.gf) ? 0.0 : maximum(abs, st.gf))
-        if st.mu <= 1e-9 && primal_inf <= opts.tol && dual_inf <= max(100 * opts.tol, 1e-4)
-            return _slacked_final_result(m, st, :converged, iter, opts)
-        end
-        if st.mu <= opts.mu_min && primal_inf <= opts.tol && dual_inf <= opts.tol * scale
+        # --- termination: the WB/Ipopt unscaled E_0 test ---
+        centrality = isempty(st.lamI) ? 0.0 : maximum(abs, st.lamI .* st.s .- st.mu)
+        if max(dual_inf, primal_inf, centrality) <= opts.tol
             return _slacked_final_result(m, st, :converged, iter, opts)
         end
         # practical convergence once the barrier has essentially vanished:
-        # the projected (NNLS) stationarity covers degenerate active sets
-        # (cost-piece definitions) where the raw residual cannot shrink
+        # at the degenerately active sets (the cost-piece definitions) the
+        # raw stationarity residual pins at ~6e3 (the strongly-evidenced
+        # condensed-form gap); the projected (NNLS) dual covers those sets
+        if st.mu <= 1e-9 && primal_inf <= opts.tol && dual_inf <= max(100 * opts.tol, 1e-4)
+            return _slacked_final_result(m, st, :converged, iter, opts)
+        end
         if st.mu <= 1e-5 && primal_inf <= opts.tol
-            if dual_inf <= max(opts.tol * scale, 1e-4)
-                return _slacked_final_result(m, st, :converged, iter, opts)
-            end
             gf_true = zeros(m.n)
             _objective_gradient(m, st.x, gf_true)
-            dual_proj = _projected_dual(m, st.x, gf_true)
-            if dual_proj <= max(opts.tol * scale, 1e-4)
+            scale = max(1.0, maximum(abs, st.gf; init=0.0))
+            if _projected_dual(m, st.x, gf_true) <= max(opts.tol * scale, 1e-4)
                 return _slacked_final_result(m, st, :converged, iter, opts)
             end
         end
@@ -1176,99 +1345,172 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         dlam = view(st.sol, (n + 1):(n + mE + mI))
         dlamI = view(dlam, (mE + 1):(mE + mI))
         ds = _slacked_ds(st)
-        # the direction must be a descent for the merit; if the Krylov solve
-        # produced a poor direction, fall back to the dense factorization
-        # the exact-penalty weight must dominate the *next* multipliers
-        # λ + dλ, not just the current ones — otherwise the Newton direction
-        # is not a merit-descent direction (observed: dφ > 0, α → 1e-6 crawl)
-        ν = max(
-            1.0,
-            maximum(abs, st.lamE; init=0.0) + maximum(abs, view(dlam, 1:mE)),
-            maximum(abs, st.lamI; init=0.0) + maximum(abs, dlamI) + 10.0,
-        )
-        # directional derivative of the slacked exact-penalty merit, as the
-        # theoretical upper bound g'd - ν‖c‖₁: the linearized ‖c + Jd‖
-        # variant overestimates the penalty change for nonlinear rows (the
-        # quadratic curvature term dominates for large steps) and rejects
-        # legitimate Newton corrections
-        dφ =
-            dot(st.gf, dx) - st.mu * (isempty(st.s) ? 0.0 : sum(ds ./ st.s)) -
-            ν * (sum(abs, st.cE) + sum(abs, st.cI .+ st.s))
-        if dφ >= 0.0 && mode === :krylov
-            ok = solve_slacked_kkt_dense!(st, m, opts)
-            ok || return _slacked_final_result(m, st, :diverged, iter, opts)
-            dx = view(st.sol, 1:n)
-            dlam = view(st.sol, (n + 1):(n + mE + mI))
-            dlamI = view(dlam, (mE + 1):(mE + mI))
-            ds = _slacked_ds(st)
-            dφ =
-                dot(st.gf, dx) - st.mu * (isempty(st.s) ? 0.0 : sum(ds ./ st.s)) -
-                ν * (sum(abs, st.cE) + sum(abs, st.cI .+ st.s))
-        end
-
-        # --- backtracking on the exact-penalty merit ---
-        α = _slacked_bound_step(st.x, st.s, dx, ds, m, opts, st.mu)
-        α0 = α
-        φ0 = slacked_merit(m, st, st.x, st.s, opts; ν=ν)
-        h0 = max(
+        # the unconstrained merit (the barrier objective) and the
+        # infeasibility of the reformulated problem at the current iterate
+        f_cur = slacked_merit(m, st, st.x, st.s, opts; ν=0.0)
+        h_cur = max(
             isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
             isempty(st.cI) ? 0.0 : maximum(abs, st.cI .+ st.s; init=0.0),
         )
-        accepted = false
-        while α > 1e-14
-            xt .= st.x .+ α .* dx
-            stt .= st.s .+ α .* ds
-            φ = slacked_merit(m, st, xt, stt, opts; ν=ν)
-            if isfinite(φ) && φ <= φ0 + 1e-4 * α * dφ
-                accepted = true
-                break
+        # the first-order predicted reduction of the unconstrained merit
+        pred0 =
+            dot(st.gf, dx) - st.mu * (isempty(st.s) ? 0.0 : sum(ds ./ st.s))
+        if mode === :krylov
+            # the Krylov solve has no inertia control: a non-descent
+            # direction is re-solved with the dense factorization
+            if pred0 >= 0.0
+                ok = solve_slacked_kkt_dense!(st, m, opts)
+                ok || return _slacked_final_result(m, st, :diverged, iter, opts)
+                dx = view(st.sol, 1:n)
+                dlam = view(st.sol, (n + 1):(n + mE + mI))
+                dlamI = view(dlam, (mE + 1):(mE + mI))
+                ds = _slacked_ds(st)
+                pred0 =
+                    dot(st.gf, dx) - st.mu * (isempty(st.s) ? 0.0 : sum(ds ./ st.s))
             end
-            if α == α0 && mode === :direct
-                # the second-order correction (Uno's
-                # compute_second_order_directions): only for the first
-                # (full fraction-to-boundary) rejected trial whose
-                # constraint residuals did not improve (the Maratos effect)
-                eval_slacked_cons!(cE_trial, cI_trial, m, xt)
-                h_trial = max(
-                    isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
-                    isempty(cI_trial) ? 0.0 : maximum(abs, cI_trial .+ stt; init=0.0),
-                )
-                if h_trial >= h0
-                    # the SOC solve overwrites st.sol (the caller's dx/dlam
-                    # are views into it): snapshot the main solution so a
-                    # failed SOC leaves the Newton direction intact for the
-                    # remaining backtracking trials
-                    sol0 = copy(st.sol)
-                    ok, αsoc = _slacked_soc!(
-                        st,
-                        m,
-                        opts,
-                        ν,
-                        φ0,
-                        dφ,
-                        α0,
-                        dx,
-                        ds,
-                        dlam,
-                        xt,
-                        stt,
-                        h_trial,
-                        cE_trial,
-                        cI_trial,
+        end
+
+        # --- the tiny-step detection (Ipopt's DetectTinyStep): the full
+        # step is accepted unchecked; two consecutive tiny steps with the
+        # small dual directions force the barrier-parameter decrease ---
+        tiny = h_cur <= 1e-4
+        if tiny
+            @inbounds for i in 1:n
+                if abs(dx[i]) / (1.0 + abs(st.x[i])) >= 10 * eps()
+                    tiny = false
+                    break
+                end
+            end
+        end
+
+        # --- the WB backtracking with the filter ---
+        α = _slacked_bound_step(st.x, st.s, dx, ds, m, opts, st.mu)
+        α0 = α
+        if get(ENV, "IPMTRACE", "0") == "1"
+            println("TRACE entry iter=", iter, " a0=", α0, " tiny=", tiny,
+                " h_cur=", h_cur, " f_cur=", round(f_cur, digits=1),
+                " pred0=", round(pred0, digits=2), " mu=", st.mu)
+        end
+        accepted = false
+        force_μ = false
+        if tiny
+            accepted = true
+            force_μ = prev_tiny_small_dual
+            prev_tiny_small_dual = maximum(abs, dlam; init=0.0) < 1e-2
+        else
+            prev_tiny_small_dual = false
+            while α > 1e-14
+                xt .= st.x .+ α .* dx
+                stt .= st.s .+ α .* ds
+                φt = slacked_merit(m, st, xt, stt, opts; ν=0.0)
+                if isfinite(φt)
+                    eval_slacked_cons!(cE_trial, cI_trial, m, xt)
+                    h_t = max(
+                        isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
+                        isempty(cI_trial) ? 0.0 : maximum(abs, cI_trial .+ stt; init=0.0),
                     )
-                    if ok
-                        α = αsoc
+                    dec = _wb_filter_accept!(
+                        filter, h_cur, f_cur, h_t, φt, α * pred0, h_init,
+                    )
+                    if get(ENV, "IPMTRACE", "0") == "1" && iter <= 3&& iter <= 3 iter <= 5
+                        println("TRACE iter=", iter, " a=", α, " h=", h_t, " f=", round(φt, digits=1),
+                            " pred=", round(α * pred0, digits=2), " h_cur=", h_cur, " -> ", dec)
+                    end
+                    if dec === :f_type || dec === :h_type
                         accepted = true
                         break
                     end
-                    st.sol .= sol0
+                    if α == α0 && mode === :direct && h_t >= h_cur
+                        # the second-order correction (Uno's
+                        # compute_second_order_directions): only for the
+                        # first (full fraction-to-boundary) rejected trial
+                        # whose constraint residuals did not improve (the
+                        # Maratos effect)
+                        # the SOC solve overwrites st.sol (the caller's
+                        # dx/dlam are views into it): snapshot the main
+                        # solution so a failed SOC leaves the Newton
+                        # direction intact for the remaining trials
+                        sol0 = copy(st.sol)
+                        ok, αsoc = _slacked_soc!(
+                            st,
+                            m,
+                            opts,
+                            filter,
+                            h_cur,
+                            f_cur,
+                            α0 * pred0,
+                            h_init,
+                            α0,
+                            dx,
+                            ds,
+                            dlam,
+                            xt,
+                            stt,
+                            h_t,
+                            cE_trial,
+                            cI_trial,
+                        )
+                        if ok
+                            α = αsoc
+                            accepted = true
+                            break
+                        end
+                        st.sol .= sol0
+                    end
                 end
+                α *= 0.5
             end
-            α *= 0.5
+        end
+        if get(ENV, "IPMTRACE", "0") == "1" && !accepted
+            println("TRACE iter=", iter, " total rejection: h_cur=", h_cur, " a0=", α0, " f_cur=", f_cur)
         end
         if !accepted
-            if primal_inf <= 100 * opts.tol && dual_inf <= max(100 * opts.tol, 1e-4)
-                return _slacked_final_result(m, st, :converged, iter, opts)
+            # the soft restoration step (the WB take_soft_restoration_step
+            # with is_acceptable_without_predicted_reduction, simplified to
+            # a single attempt): the full fraction-to-boundary step
+            # accepted against the relaxed h-type tests — the WB never
+            # fails an iteration on a total rejection
+            xt .= st.x .+ α0 .* dx
+            stt .= st.s .+ α0 .* ds
+            φr = slacked_merit(m, st, xt, stt, opts; ν=0.0)
+            if isfinite(φr) && h_cur > 0.0
+                eval_slacked_cons!(cE_trial, cI_trial, m, xt)
+                h_r = max(
+                    isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
+                    isempty(cI_trial) ? 0.0 : maximum(abs, cI_trial .+ stt; init=0.0),
+                )
+                okr = h_r < 0.999 * 1e2
+                if okr && f_cur < φr
+                    magnitude = 10.0 < abs(f_cur) ? log10(abs(f_cur)) : 1.0
+                    okr = !(5.0 + magnitude < log10(φr - f_cur))
+                end
+                okr = okr && (h_r < 0.999 * h_cur || φr < f_cur - 1e-3 * h_r)
+                if okr
+                    for (hi, fi) in filter.entries
+                        (h_r < 0.999 * hi || φr < fi - 1e-3 * h_r) || (okr = false; break)
+                    end
+                end
+                if okr
+                    accepted = true
+                    α = α0
+                end
+            end
+        end
+        if !accepted
+            # the feasibility restoration phase (the WB FeasibilityRestoration):
+            # minimize the constraint violation from the current point until
+            # it drops below the smallest filter infeasibility
+            h_ref = isempty(filter.entries) ? h_cur : minimum(h for (h, _) in filter.entries)
+            if _slacked_restoration!(m, st, opts, h_ref)
+                # the restored point: re-initialize the slacks and the duals
+                # on the central path
+                eval_slacked_cons!(st.cE, st.cI, m, st.x)
+                @inbounds for i in 1:mI
+                    st.s[i] = max(-st.cI[i], 1e-2)
+                    st.lamI[i] = st.mu / st.s[i]
+                end
+                _relax_bounds_around!(m, st.x, st.mu)
+                continue
             end
             return _slacked_final_result(m, st, :diverged, iter, opts)
         end
@@ -1283,10 +1525,13 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # reset in the condensed form)
         st.lamI .+= α .* dlamI
         st.lamI .= max.(st.lamI, 0.0)
-        # μ-aware slack floor: the fixed s_min clamp freezes the slacks far
-        # above the central path once μ falls below it (s* ≈ μ/λ*), pinning
-        # the implied multipliers λI = μ/s near zero and turning the Σ block
-        # μ/s² into a damping wall for the multiplier updates.
+        # the slack floor (a condensed-form counterpart of the WB κ_Σ
+        # reset + bound relaxation on the slack bounds): without it the
+        # inactive slacks shrink toward 0, pinning the implied duals
+        # λI = μ/s near zero, and the multiplier 1-norm in the μ-update
+        # scaling stays ~1 — the degenerately active sets (the cost-piece
+        # definitions) then pin E_μ and deadlock the barrier parameter
+        # (observed on case5: the dual pinned at ~6110, μ frozen at 0.1)
         st.s .= max.(st.s, min(opts.s_min, 1e-3 * st.mu))
         # the adaptive τ (→ 1 as μ → 0) can round a step exactly onto a
         # bound once the (1-τ) slack falls below the FP resolution; move
@@ -1295,13 +1540,10 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # relax_bounds_around)
         _relax_bounds_around!(m, st.x, st.mu)
 
-        # --- μ update (Ipopt Eq. 7, the Uno/Ipopt scalings) with a
-        # stagnation escape ---
+        # --- μ update (Ipopt Eq. 7, the Uno/Ipopt scalings) ---
         # the primal-dual error from the explicit multipliers, scaled by
         # the multiplier 1-norm over the system size
-        # (residual_scaling_threshold = 100): the degenerately active sets
-        # (cost-piece definitions) carry large phantom duals and no longer
-        # pin the stationarity measure. The centrality is the shifted
+        # (residual_scaling_threshold = 100). The centrality is the shifted
         # complementarity λI·s - μ in the product form (Uno's
         # compute_centrality_error).
         nlb = count(i -> !m.fixed_bounds[i] && isfinite(m.xl[i]), 1:m.n)
@@ -1313,28 +1555,36 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         sc_comp = max(1.0, sum(abs, st.lamI) / (100 * max(mI, 1)))
         centrality = isempty(st.lamI) ? 0.0 : maximum(abs, st.lamI .* st.s .- st.mu)
         E_mu = max(dual_inf / sc_stat, primal_inf, centrality / sc_comp)
-        stagnant = st.last_E <= 1.1 * E_mu
-        st.last_E = E_mu
-        # the WB Eq. 7 decrease: μ ← max(μ_min, min(k_μ μ, μ^θ_μ)) — the
-        # same formula for the quality rule and the forced (stagnation)
-        # decreases (Uno's force_barrier_parameter_decrease)
-        if E_mu <= opts.theta_mu * st.mu
-            # NOTE: the WB while-form (μ can drop several times per
-            # iteration once E_μ is tiny, recomputing the centrality) goes
-            # here with the filter line search (WB gap 5); the exact-penalty
-            # Armijo cannot follow the multi-drop steps and loosens the
-            # endgame. Single decrease for now.
+        # the WB while-form: while E_μ ≤ k_ε·μ (k_ε = 10), μ ←
+        # max(μ_min/10, min(k_μ μ, μ^θ_μ)), recomputing only the centrality
+        # after each decrease (the stationarity and the primal measures are
+        # μ-independent within the iteration)
+        decrease_mu() = begin
             st.mu = max(
-                opts.mu_min,
-                min(
-                    opts.mu_linear_decrease_factor * st.mu,
-                    st.mu^opts.mu_superlinear_decrease_power,
-                ),
+                opts.mu_min / 10,
+                min(opts.mu_linear_decrease_factor * st.mu, st.mu^opts.mu_superlinear_decrease_power),
             )
-        elseif E_mu <= 1e-3 ||
-            primal_inf <= 100 * opts.tol ||
-            (stagnant && primal_inf <= 1e-3)
-            st.mu = max(opts.mu_min, opts.mu_linear_decrease_factor * st.mu)
+        end
+        while E_mu <= 10.0 * st.mu
+            old_mu = st.mu
+            decrease_mu()
+            st.mu >= old_mu && break # the terminal barrier reached
+            centrality = isempty(st.lamI) ? 0.0 : maximum(abs, st.lamI .* st.s .- st.mu)
+            E_mu = max(dual_inf / sc_stat, primal_inf, centrality / sc_comp)
+        end
+        # the forced decrease after two consecutive tiny steps with the
+        # small dual directions (Uno's force_barrier_parameter_decrease)
+        if force_μ
+            decrease_mu()
+        end
+        # the condensed-form escape (strongly evidenced): at the
+        # degenerately active sets (the cost-piece definitions) the
+        # stationarity residual pins at ~6e3 while the primal is feasible —
+        # the WB tiny-step detector cannot fire (the direction is not below
+        # the machine-epsilon threshold) and μ deadlocks. The primal
+        # feasibility alone then unblocks the barrier parameter.
+        if !force_μ && primal_inf <= 100 * opts.tol && E_mu > 10.0 * st.mu
+            decrease_mu()
         end
 
         opts.verbose && println(
@@ -1343,21 +1593,6 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         if time() - t0 > opts.max_time
             return _slacked_final_result(m, st, :max_iter, iter, opts)
         end
-        # global stall: at the terminal barrier, the state has stopped
-        # moving (frozen objective and residuals) — further iterations
-        # cannot improve anything; let _slacked_final_result apply the
-        # practical-convergence upgrade instead of burning max_iter
-        fhist[iter % 3 + 1] = st.f
-        fwindow = abs(st.f - fhist[(iter + 1) % 3 + 1]) <= 1e-8 * max(abs(st.f), 1.0)
-        if st.mu <= opts.mu_min
-            if fwindow && abs(dual_inf - prev_dual) <= 1e-8 * max(dual_inf, 1.0)
-                nstall += 1
-            else
-                nstall = 0
-            end
-            prev_dual = dual_inf
-            nstall >= 2 && return _slacked_final_result(m, st, :max_iter, iter, opts)
-        end
     end
     return _slacked_final_result(m, st, :max_iter, opts.max_iter, opts)
 end
@@ -1365,45 +1600,6 @@ end
 function _slacked_final_result(
     m::IPMModel, st::SlackedState, status::Symbol, iterations::Int, opts::IPMOptions
 )
-    if status in (:diverged, :max_iter)
-        cI_all = zeros(NonconvexInteriorPoint.mI(m))
-        cE_all = zeros(st.mE)
-        eval_nonlinear_cons!(cE_all, cI_all, m, st.x)
-        eval_linear_cons!(cE_all, cI_all, m, st.x)
-        primal_inf = max(
-            isempty(cE_all) ? 0.0 : maximum(abs, cE_all),
-            isempty(cI_all) ? 0.0 : maximum(v -> max(v, 0.0), cI_all),
-            _set_violation(m, st.x),
-        )
-        rstat = copy(st.gf)
-        _jteq_λ!(rstat, m, st.x, st.lamE)
-        if m.jump !== nothing
-            Jsl = _jump_slacked_jacobian(m, st.x)
-            mul!(rstat, Jsl', [st.lamI; st.lamE], 1.0, 1.0)
-        else
-            for (k, c) in enumerate(m.nlineqs)
-                m.nlineq_barrier[k] && continue
-                d = getdim(c)
-                jtprod!(
-                    rstat,
-                    c,
-                    st.x,
-                    view(st.lamI, _lamI_offset(m, k):(_lamI_offset(m, k) + d - 1)),
-                )
-            end
-        end
-        dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
-        # the projected test uses the true objective gradient: the explicit
-        # multipliers in rstat and the barrier terms must not be
-        # double-counted by the NNLS
-        gf_true = zeros(m.n)
-        _objective_gradient(m, st.x, gf_true)
-        dual_proj = _projected_dual(m, st.x, gf_true)
-        if primal_inf <= max(1000 * opts.tol, 1e-4) &&
-            min(dual_inf, dual_proj) <= max(100 * opts.tol, 1e-4)
-            status = :converged
-        end
-    end
     fmin = m.obj === nothing ? 0.0 : Float64(m.obj(st.x))
     return IPMResult(copy(st.x), fmin, status, m.counter[], iterations)
 end
