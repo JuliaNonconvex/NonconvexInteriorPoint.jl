@@ -1158,11 +1158,11 @@ function _slacked_soc!(
         # used here — they re-assemble the RHS from the state and would
         # discard the SOC right-hand side.
         ok = if m.jump !== nothing && n + mE + mI > 600
-            solve_slacked_kkt_sparse!(st, m, opts) || _scaled_eigen_kkt_solve!(st, n)
+            solve_slacked_kkt_sparse!(st, m, opts) ||
+                (_scaled_eigen_kkt_solve!(st, n) && (_unscale_slacked_duals!(st); true))
         else
-            _scaled_eigen_kkt_solve!(st, n)
+            _scaled_eigen_kkt_solve!(st, n) && (_unscale_slacked_duals!(st); true)
         end
-        ok && _unscale_slacked_duals!(st)
         ok || return false, 0.0
         dxs = view(st.sol, 1:n)
         dlams = view(st.sol, (n + 1):(n + mE + mI))
@@ -1284,12 +1284,12 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
             ),
         )
     end
-    # feasibility stage for infeasible starts (the slacks absorb the
-    # inequality violations by construction, but the bounds and equalities
-    # still benefit from a pre-barrier feasibility push)
+    # no feasibility stage (the WB/Ipopt flow): the infeasible start is
+    # handled by the filter's h-type steps, which are the feasibility
+    # push — the pre-stage skipped that whole phase and sent the
+    # trajectory into a different state than Ipopt's
     if !_strictly_feasible_zone(m, x)
-        opts.verbose && println("feasibility stage: restoring feasibility")
-        _feasibility_stage!(m, x, opts)
+        _relax_bounds_around!(m, x, opts.mu_init)
     end
     cE0 = zeros(mE)
     cI0 = zeros(mI)
@@ -1500,7 +1500,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                         isempty(cI_trial) ? 0.0 : maximum(abs, cI_trial .+ stt; init=0.0),
                     )
                     dec = _wb_filter_accept!(
-                        filter, h_cur, f_cur, h_t, φt, α * pred0, h_init,
+                        filter, h_cur, f_cur, h_t, φt, -α * pred0, h_init,
                     )
                     if dec === :f_type || dec === :h_type
                         accepted = true
@@ -1524,7 +1524,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                             filter,
                             h_cur,
                             f_cur,
-                            α0 * pred0,
+                            -α0 * pred0,
                             h_init,
                             α0,
                             dx,
