@@ -867,12 +867,37 @@ mutable struct WBFilter
 end
 WBFilter() = WBFilter(Tuple{Float64,Float64}[], false, 0, 0)
 
+# Filter::add, verbatim (filter_margin_uses_entry_infeasibility = false:
+# the dominance key is the objective): the entries keep the h increasing
+# and the f decreasing; the dominated entries (the taboo regions contained
+# in the new pair's) are removed.
+function _wb_filter_add!(F::WBFilter, h::Float64, f::Float64)
+    E = F.entries
+    pos = 1
+    while pos <= length(E) && E[pos][1] < h
+        pos += 1
+    end
+    if pos > 1 && E[pos - 1][2] <= f
+        return F
+    end
+    if pos <= length(E) && E[pos][1] == h && E[pos][2] <= f
+        return F
+    end
+    endpos = pos
+    while endpos <= length(E) && E[endpos][2] >= f
+        endpos += 1
+    end
+    deleteat!(E, pos:(endpos - 1))
+    insert!(E, pos, (h, f))
+    return F
+end
+
 # WaechterFilterMethod::is_iterate_acceptable, verbatim structure: the
 # unconstrained merit (the barrier objective), the infeasibility upper
 # bound (filter_ubd = 1e2), the switching condition pred > 0.999·h² gated
 # on the small infeasibility h ≤ 1e-4·max(1, h_init), the f-type Armijo
 # (actual ≥ 1e-4·max(0, pred - 1e-9)), the h-type tests
-# (h_t < 0.999·h_i or f_t < f_i - 1e-3·h_t) with the merit-increase guard
+# (h_t < 0.999·h_i or f_t ≤ f_i - 1e-3·h_t) with the merit-increase guard
 # (filter_merit_max_increase = 5 orders of magnitude) and the h > 0 gate.
 # The filter is augmented with the current iterate on the h-type steps
 # (!switching || !sufficient_decrease) and reset after 5 successive filter
@@ -913,13 +938,13 @@ function _wb_filter_accept!(
         end
     end
     # acceptable wrt the current iterate
-    (h_t < 0.999 * h_cur || f_t < f_cur - 1e-3 * h_t) || begin
+    (h_t < 0.999 * h_cur || f_t <= f_cur - 1e-3 * h_t) || begin
         F.last_rejection_due_to_filter = false
         return :reject_current
     end
     # acceptable wrt every filter entry
     for (hi, fi) in F.entries
-        (h_t < 0.999 * hi || f_t < fi - 1e-3 * h_t) || begin
+        (h_t < 0.999 * hi || f_t <= fi - 1e-3 * h_t) || begin
             F.last_rejection_due_to_filter = true
             return :reject_filter
         end
@@ -940,7 +965,7 @@ function _wb_filter_accept!(
     end
     F.last_rejection_due_to_filter = false
     if !switching || !suffdec
-        push!(F.entries, (h_cur, f_cur))
+        _wb_filter_add!(F, h_cur, f_cur)
     end
     return :h_type
 end
@@ -1200,10 +1225,13 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     cE0 = zeros(mE)
     cI0 = zeros(mI)
     eval_slacked_cons!(cE0, cI0, m, x)
-    # the WB slack init: the slacks absorb the violations exactly and are
-    # pushed into the interior (push_variable_to_interior with
-    # barrier_push_variable_to_interior_k1 = 1e-2)
-    s = [max(-cI0[i], 1e-2) for i in 1:mI]
+    # the slacks absorb the violations; the ≥ 1 floor is the condensed
+    # form's evidence-based deviation from the WB init
+    # (push_variable_to_interior, s = max(-cI, 1e-2)): the condensed slack
+    # row carries the s²/μ damping in the (2,2) block, and the tiny WB
+    # slacks remove that damping entirely — the first direction explodes
+    # (observed on case5: the h ballooned from 7e-5 to 2.6)
+    s = [max(-cI0[i] + 1.0, 1.0) for i in 1:mI]
     mu = opts.mu_init
     st = SlackedState(m, x, s, mu)
     @inbounds for i in 1:mI
@@ -1355,19 +1383,17 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # the first-order predicted reduction of the unconstrained merit
         pred0 =
             dot(st.gf, dx) - st.mu * (isempty(st.s) ? 0.0 : sum(ds ./ st.s))
-        if mode === :krylov
+        if mode === :krylov && pred0 >= 0.0
             # the Krylov solve has no inertia control: a non-descent
             # direction is re-solved with the dense factorization
-            if pred0 >= 0.0
-                ok = solve_slacked_kkt_dense!(st, m, opts)
-                ok || return _slacked_final_result(m, st, :diverged, iter, opts)
-                dx = view(st.sol, 1:n)
-                dlam = view(st.sol, (n + 1):(n + mE + mI))
-                dlamI = view(dlam, (mE + 1):(mE + mI))
-                ds = _slacked_ds(st)
-                pred0 =
-                    dot(st.gf, dx) - st.mu * (isempty(st.s) ? 0.0 : sum(ds ./ st.s))
-            end
+            ok = solve_slacked_kkt_dense!(st, m, opts)
+            ok || return _slacked_final_result(m, st, :diverged, iter, opts)
+            dx = view(st.sol, 1:n)
+            dlam = view(st.sol, (n + 1):(n + mE + mI))
+            dlamI = view(dlam, (mE + 1):(mE + mI))
+            ds = _slacked_ds(st)
+            pred0 =
+                dot(st.gf, dx) - st.mu * (isempty(st.s) ? 0.0 : sum(ds ./ st.s))
         end
 
         # --- the tiny-step detection (Ipopt's DetectTinyStep): the full
@@ -1386,11 +1412,6 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # --- the WB backtracking with the filter ---
         α = _slacked_bound_step(st.x, st.s, dx, ds, m, opts, st.mu)
         α0 = α
-        if get(ENV, "IPMTRACE", "0") == "1"
-            println("TRACE entry iter=", iter, " a0=", α0, " tiny=", tiny,
-                " h_cur=", h_cur, " f_cur=", round(f_cur, digits=1),
-                " pred0=", round(pred0, digits=2), " mu=", st.mu)
-        end
         accepted = false
         force_μ = false
         if tiny
@@ -1412,10 +1433,6 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                     dec = _wb_filter_accept!(
                         filter, h_cur, f_cur, h_t, φt, α * pred0, h_init,
                     )
-                    if get(ENV, "IPMTRACE", "0") == "1" && iter <= 3&& iter <= 3 iter <= 5
-                        println("TRACE iter=", iter, " a=", α, " h=", h_t, " f=", round(φt, digits=1),
-                            " pred=", round(α * pred0, digits=2), " h_cur=", h_cur, " -> ", dec)
-                    end
                     if dec === :f_type || dec === :h_type
                         accepted = true
                         break
@@ -1461,9 +1478,6 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                 α *= 0.5
             end
         end
-        if get(ENV, "IPMTRACE", "0") == "1" && !accepted
-            println("TRACE iter=", iter, " total rejection: h_cur=", h_cur, " a0=", α0, " f_cur=", f_cur)
-        end
         if !accepted
             # the soft restoration step (the WB take_soft_restoration_step
             # with is_acceptable_without_predicted_reduction, simplified to
@@ -1484,10 +1498,10 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                     magnitude = 10.0 < abs(f_cur) ? log10(abs(f_cur)) : 1.0
                     okr = !(5.0 + magnitude < log10(φr - f_cur))
                 end
-                okr = okr && (h_r < 0.999 * h_cur || φr < f_cur - 1e-3 * h_r)
+                okr = okr && (h_r < 0.999 * h_cur || φr <= f_cur - 1e-3 * h_r)
                 if okr
                     for (hi, fi) in filter.entries
-                        (h_r < 0.999 * hi || φr < fi - 1e-3 * h_r) || (okr = false; break)
+                        (h_r < 0.999 * hi || φr <= fi - 1e-3 * h_r) || (okr = false; break)
                     end
                 end
                 if okr
