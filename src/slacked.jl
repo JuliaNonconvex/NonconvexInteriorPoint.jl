@@ -512,6 +512,34 @@ function _scalar_barrier_second(; x0::Real, d::Real, mu::Real, type::Symbol)
 end
 
 # Assemble the dense reduced KKT matrix and right-hand side.
+# The Ipopt gradient-based constraint scaling (nlp_scaling_max_gradient =
+# 100, nlp_scaling_min_value = 1e-8): d_i = clamp(‖∇c_i‖∞, 1e-8, 100). A
+# zero row (the unassembled Jacobian on the krylov fallback, or a constant
+# constraint) gets no scaling.
+function _row_weights(J::AbstractMatrix)
+    m, cols = size(J)
+    w = Vector{Float64}(undef, m)
+    @inbounds for i in 1:m
+        r = 0.0
+        for j in 1:cols
+            a = abs(J[i, j])
+            a > r && (r = a)
+        end
+        w[i] = r == 0.0 ? 1.0 : clamp(r, 1e-8, 100.0)
+    end
+    return w
+end
+
+# Undo the constraint-block row scaling: the scaled KKT solves for w·dλ.
+function _unscale_slacked_duals!(st::SlackedState)
+    w = _row_weights(st.J)
+    n = st.n
+    @inbounds for i in 1:(st.mE + st.mI)
+        st.sol[n + i] /= w[i]
+    end
+    return st.sol
+end
+
 function assemble_slacked_kkt!(
     st::SlackedState, m::IPMModel, opts::IPMOptions, δw::Float64, δc::Float64
 )
@@ -558,6 +586,24 @@ function assemble_slacked_kkt!(
     st.rhs[(n + 1):(n + mE)] .= .-st.cE
     @inbounds for i in 1:mI
         st.rhs[n + mE + i] = -st.cI[i] + (st.s[i]^2 * st.lamI[i] / st.mu - 2 * st.s[i])
+    end
+    # the Ipopt gradient-based constraint scaling (a diagonal congruence
+    # on the constraint block): the rows are normalized to a bounded
+    # infinity-norm so the violated apparent-power rows (the 1/v^3-scale
+    # derivatives) cannot dominate the Newton system; the dual block then
+    # solves for w·dλ and is un-scaled in the solve functions. A zero row
+    # (the unassembled Jacobian on the krylov fallback) disables the
+    # scaling.
+    w = _row_weights(st.J)
+    @inbounds for i in 1:(mE + mI)
+        wi = w[i]
+        wi == 1.0 && continue
+        for j in 1:n
+            st.K[j, n + i] /= wi
+            st.K[n + i, j] /= wi
+        end
+        st.K[n + i, n + i] /= wi^2
+        st.rhs[n + i] /= wi
     end
     return nothing
 end
@@ -666,6 +712,20 @@ function _fill_slacked_kkt_sparse!(
     @inbounds for i in 1:mI
         v[pos[(n + mE + i, n + mE + i)]] -= δc + st.s[i]^2 / st.mu
     end
+    # the Ipopt gradient-based constraint scaling (as in the dense
+    # assembly): the J-block entries scale by 1/w, the (2,2) diagonals by
+    # 1/w²
+    w = _row_weights(st.J)
+    @inbounds for k in eachindex(cache.I)
+        a = cache.I[k]
+        b = cache.J[k]
+        if a > n
+            v[k] /= w[a - n]
+        end
+        if b > n
+            v[k] /= w[b - n]
+        end
+    end
     return sparse(cache.I, cache.J, cache.vals, cache.N, cache.N)
 end
 
@@ -715,6 +775,7 @@ function solve_slacked_kkt_sparse!(
                     sols = zeros(size(K, 1))
                     _ldl_truncated_solve!(sols, F, copy(st.rhs) ./ s, 1e-14)
                     st.sol .= sols ./ s
+                    _unscale_slacked_duals!(st)
                     return true
                 end
             end
@@ -739,10 +800,15 @@ function solve_slacked_kkt_dense!(
     for trial in 1:14
         assemble_slacked_kkt!(st, m, opts, δw, δc)
         if _scaled_eigen_kkt_solve!(st, n)
+            _unscale_slacked_duals!(st)
             return true
         end
         δc *= 10.0
-        δw = max(δw * 100.0, 1e-4)
+        # the primal regularization must be able to reach the scale of the
+        # Hessian's null-space directions (the degenerate active sets):
+        # below that scale the regularized direction stays flat and the
+        # line search deadlocks (the case5 endgame)
+        δw = max(δw * 100.0, 1e-2)
     end
     return false
 end
@@ -1079,11 +1145,13 @@ function _slacked_soc!(
     cI_new = similar(cI_trial)
     for _ in 1:4
         # the SOC RHS: the primal part is reused from the main solve, only
-        # the constraint part changes (the centering terms stay)
-        st.rhs[(n + 1):(n + mE)] .= .-rE
+        # the constraint part changes (the centering terms stay); the rows
+        # are scaled by the same constraint weights as the assembly
+        w = _row_weights(st.J)
+        st.rhs[(n + 1):(n + mE)] .= .-rE ./ w[1:mE]
         @inbounds for i in 1:mI
             st.rhs[n + mE + i] =
-                -rI[i] + (st.s[i]^2 * st.lamI[i] / st.mu - 2 * st.s[i])
+                (-rI[i] + (st.s[i]^2 * st.lamI[i] / st.mu - 2 * st.s[i])) / w[mE + i]
         end
         # the WB "same factorization": solve the already-assembled st.K with
         # the SOC RHS directly. NOTE: the dense solve functions must NOT be
@@ -1094,6 +1162,7 @@ function _slacked_soc!(
         else
             _scaled_eigen_kkt_solve!(st, n)
         end
+        ok && _unscale_slacked_duals!(st)
         ok || return false, 0.0
         dxs = view(st.sol, 1:n)
         dlams = view(st.sol, (n + 1):(n + mE + mI))
