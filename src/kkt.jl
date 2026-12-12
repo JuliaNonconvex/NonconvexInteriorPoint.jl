@@ -512,6 +512,73 @@ function barrier_gradient!(
 end
 
 # Assemble the dense KKT matrix and right-hand side (primal barrier form).
+
+# Equality-multiplier Lagrangian Σₖ λE_k·c_E,k(x). The unslacked Newton system
+# is the Newton step of L = φ_μ + λEᵀ c_E (its stationarity residual is
+# g + J_Eᵀ λE), so the Hessian block must include ∇²(λEᵀ c_E). The slacked
+# path already includes it (_slacked_lagrangian); the objective and the
+# barrier terms are excluded here so nothing is counted twice.
+function _eq_lagrangian_closure(m::IPMModel, lamE::AbstractVector)
+    nje = m.jump === nothing ? 0 : m.n_jump_eq
+    isempty(m.nleqs) && return nothing
+    nat = m.nleqs[(nje > 0 ? 2 : 1):end]
+    isempty(nat) && return nothing
+    return function (x)
+        L = 0.0
+        offset = nje + 1
+        for c in nat
+            d = getdim(c)
+            L += dot(view(lamE, offset:(offset + d - 1)), _vec(c(x)))
+            offset += d
+        end
+        return L
+    end
+end
+
+# Dense Hessian of the equality-multiplier Lagrangian (JuMP and native parts).
+function _eq_lagrangian_hessian!(W::AbstractMatrix, m::IPMModel, x::AbstractVector, lamE::AbstractVector)
+    fill!(W, 0.0)
+    if m.jump !== nothing && m.jump.neq > 0
+        jm = m.jump
+        w = zeros(jm.nineq + jm.neq)
+        @inbounds for i in 1:jm.neq
+            w[jm.nineq + i] = lamE[i]
+        end
+        hvals = zeros(length(jm.hess_rows))
+        NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, 0.0, w)
+        @inbounds for k in eachindex(jm.hess_rows)
+            i, j = jm.hess_rows[k], jm.hess_cols[k]
+            W[i, j] += hvals[k]
+            i == j || (W[j, i] += hvals[k])
+        end
+    end
+    cl = _eq_lagrangian_closure(m, lamE)
+    cl === nothing || (W .+= value_hessian(cl, x))
+    return W
+end
+
+# Matrix-free product of the equality-multiplier Lagrangian Hessian with dx.
+function _eq_lagrangian_hvp(m::IPMModel, x::AbstractVector, lamE::AbstractVector, dx::AbstractVector)
+    y = zeros(length(x))
+    if m.jump !== nothing && m.jump.neq > 0
+        jm = m.jump
+        w = zeros(jm.nineq + jm.neq)
+        @inbounds for i in 1:jm.neq
+            w[jm.nineq + i] = lamE[i]
+        end
+        hvals = zeros(length(jm.hess_rows))
+        NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, 0.0, w)
+        @inbounds for k in eachindex(jm.hess_rows)
+            i, j = jm.hess_rows[k], jm.hess_cols[k]
+            y[i] += hvals[k] * dx[j]
+            i == j || (y[j] += hvals[k] * dx[i])
+        end
+    end
+    cl = _eq_lagrangian_closure(m, lamE)
+    cl === nothing || (y .+= hvp(cl, x, dx))
+    return y
+end
+
 function assemble_kkt_dense!(
     st::IPMState, m::IPMModel, opts::IPMOptions, δw::Float64, δc::Float64
 )
@@ -528,6 +595,7 @@ function assemble_kkt_dense!(
             zeros(n, n)
         end
     end
+    H .+= _eq_lagrangian_hessian!(zeros(n, n), m, st.x, st.lamE)
     K11 = view(st.K, 1:n, 1:n)
     copyto!(K11, H)
     @inbounds for i in 1:n
@@ -1115,6 +1183,7 @@ function LinearAlgebra.mul!(y, op::KKTLinearOp, u)
         )
         yx .+= st.mu .* bar
     end
+    yx .+= _eq_lagrangian_hvp(m, st.x, st.lamE, dx)
     yx .+= op.δw .* dx
     # (1,2): J_E' dλ
     offset = 1
@@ -1231,6 +1300,7 @@ function solve_kkt_krylov!(st::IPMState, m::IPMModel, opts::IPMOptions)
                     zeros(st.n, st.n)
                 end
             end
+            H .+= _eq_lagrangian_hessian!(zeros(st.n, st.n), m, st.x, st.lamE)
             @inbounds for i in 1:st.n
                 H[i, i] += δw
             end
