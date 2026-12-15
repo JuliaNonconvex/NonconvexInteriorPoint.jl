@@ -748,8 +748,7 @@ end
 # first barrier iterations are not pinned to the boundary (a landing
 # exactly on the boundary degenerates the barrier Hessian and stalls the
 # solver).
-function _violation_objective(m::IPMModel, x::AbstractVector)
-    ε = 1e-2
+function _violation_objective(m::IPMModel, x::AbstractVector; ε::Float64=1e-2)
     v = 0.0
     for c in m.nlineqs
         for ci in _vec(c(x))
@@ -787,9 +786,10 @@ mutable struct ViolationHessianOp
     δ::Float64
     n::Int
     w::Float64
+    ε::Float64
 end
-ViolationHessianOp(f, x::Vector{Float64}, δ::Float64, n::Int) =
-    ViolationHessianOp(f, x, δ, n, 0.0)
+ViolationHessianOp(f, x::Vector{Float64}, δ::Float64, n::Int; w::Float64=0.0, ε::Float64=1e-2) =
+    ViolationHessianOp(f, x, δ, n, w, ε)
 Base.size(op::ViolationHessianOp) = (op.n, op.n)
 Base.size(op::ViolationHessianOp, d::Int) = size(op)[d]
 Base.eltype(::ViolationHessianOp) = Float64
@@ -798,7 +798,7 @@ function LinearAlgebra.mul!(y, op::ViolationHessianOp, u)
     if op.f isa IPMModel
         # JuMP-converted model: the violation Hessian product comes from the
         # evaluator (the closure over the evaluator cannot be AD-traced)
-        _jump_violation_hessprod!(y, op.f, op.x, u; w=op.w)
+        _jump_violation_hessprod!(y, op.f, op.x, u; w=op.w, ε=op.ε)
     else
         hvp!(y, op.f, op.x, u)
     end
@@ -813,15 +813,20 @@ end
 # within the solver tolerance, or gives up after `feasibility_max_iter`
 # iterations (the C¹-extended barrier then continues from wherever the
 # stage left off).
-function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
+function _feasibility_stage!(
+    m::IPMModel, x::Vector{Float64}, opts::IPMOptions; slacked::Bool=false
+)
     opts.feasibility_max_iter > 0 || return nothing
-    _strictly_feasible_zone(m, x) && return nothing
+    _strictly_feasible_zone(m, x) && !slacked && return nothing
     # a weak objective pull on the violation minimization: the pure
     # violation measure can land in a poor feasible basin (the stage IS the
     # basin-chooser for infeasible starts); the weight is small enough to
-    # leave the feasibility dynamics intact
-    wstage = 1e-8
-    fθ = z -> _violation_objective(m, z)
+    # leave the feasibility dynamics intact. For the slacked path the
+    # original inequalities are absorbed by slacks, so only the constraint
+    # residuals matter and the margin must not bias active constraints.
+    wstage = slacked ? 1e-11 : 1e-8
+    ε = slacked ? 1e-5 : 1e-2
+    fθ = z -> _violation_objective(m, z; ε=ε)
     f! = z -> fθ(z) + wstage * (m.obj === nothing ? 0.0 : Float64(m.obj(z)))
     xt = similar(x)
     g = similar(x)
@@ -830,7 +835,7 @@ function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
     for iter in 1:opts.feasibility_max_iter
         m.counter[] += 1 + length(m.nlineqs) + length(m.nleqs)
         if m.jump !== nothing
-            _jump_stage_gradient!(g, m, x, wstage)
+            _jump_stage_gradient!(g, m, x, wstage; ε=ε)
         else
             _, gr = value_gradient(f!, x)
             gr === nothing && return nothing
@@ -845,7 +850,7 @@ function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
         # applications per Newton step (each an evaluator Hessian product),
         # which dominates the stage cost on small models.
         if m.jump !== nothing && m.n > 512
-            Hs = _jump_violation_hessian_sparse!(m, x, wstage)
+            Hs = _jump_violation_hessian_sparse!(m, x, wstage; ε=ε)
             for retry in 1:7
                 okd = try
                     F = cholesky(Symmetric(Hs) + δ * I)
@@ -862,7 +867,7 @@ function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
             end
         end
         if m.jump !== nothing && m.n <= 512
-            Hd = _jump_violation_hessian!(Matrix{Float64}(undef, m.n, m.n), m, x, wstage)
+            Hd = _jump_violation_hessian!(Matrix{Float64}(undef, m.n, m.n), m, x, wstage; ε=ε)
             for retry in 1:7
                 okd = try
                     F = cholesky!(Symmetric(Hd) + δ * I)
@@ -884,7 +889,7 @@ function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
             # loop must not fall back to the closure operator for them.
             for _ in 1:7
                 op = if m.jump !== nothing
-                    ViolationHessianOp(m, x, δ, m.n, wstage)
+                    ViolationHessianOp(m, x, δ, m.n; w=wstage, ε=ε)
                 else
                     ViolationHessianOp(f!, x, δ, m.n)
                 end
@@ -1134,8 +1139,20 @@ end
 # feasible point.
 function _projected_dual(m::IPMModel, x::AbstractVector, r::AbstractVector)
     J = _full_jacobian(m, x)
+    nineq = mI(m)
+    # Only active inequalities may carry nonzero multipliers in a KKT
+    # certificate; including inactive rows makes the projection vacuous
+    # whenever the constraint gradients span R^n.
+    cE = zeros(mE(m))
+    cI = zeros(mI(m))
+    eval_nonlinear_cons!(cE, cI, m, x)
+    eval_linear_cons!(cE, cI, m, x)
+    active_ineq = [i for i in 1:nineq if cI[i] >= -1e-6]
     rows = Matrix{Float64}[]
-    push!(rows, J)
+    isempty(active_ineq) || push!(rows, J[active_ineq, :])
+    if size(J, 1) > nineq
+        push!(rows, J[(nineq + 1):end, :])
+    end
     bndrows = Int[]
     for i in 1:m.n
         m.fixed_bounds[i] && continue
@@ -1154,12 +1171,13 @@ function _projected_dual(m::IPMModel, x::AbstractVector, r::AbstractVector)
             push!(bndrows, i)
         end
     end
+    isempty(rows) && return maximum(abs, r; init=0.0)
     P = reduce(vcat, rows)
-    nineq = mI(m)
+    nact = length(active_ineq)
     meq = size(J, 1) - nineq
     nb = length(bndrows)
-    # lower bounds: ineq ≥ 0, eq free, near-active bounds ≥ 0
-    lb = vcat(fill(0.0, nineq), fill(-Inf, meq), fill(0.0, nb))
+    # active inequalities: λ ≥ 0, equalities free, near-active bounds ≥ 0
+    lb = vcat(fill(0.0, nact), fill(-Inf, meq), fill(0.0, nb))
     G = P * P' + 1e-10 * I
     b = P * r
     # the stationarity residual is r + P'λ, so the unconstrained multipliers
@@ -1205,8 +1223,9 @@ function _final_result(
         # both dual certificates must hold: the projected-dual fit alone can
         # pass at a point whose barrier stationarity residual is still large
         # (seen on the OPF case 118, ~4% above the optimum)
-        if primal_inf <= 1000 * opts.tol &&
-            max(dual_inf, dual_proj) <= max(100 * opts.tol, 1e-4)
+        scale = max(1.0, isempty(st.gf) ? 0.0 : maximum(abs, st.gf))
+        if primal_inf <= max(100 * opts.tol, 1e-6) &&
+            dual_proj <= max(100 * opts.tol * scale, 1e-4)
             status = :converged
         end
     end

@@ -561,9 +561,10 @@ end
 # e.g. the 117k case118 point where Ipopt's interleaved restoration finds
 # the 97k basin).
 function _jump_stage_gradient!(
-    g::AbstractVector, m::IPMModel, x::AbstractVector, w::Float64
+    g::AbstractVector, m::IPMModel, x::AbstractVector, w::Float64;
+    ε::Float64=1e-2,
 )
-    _jump_violation_gradient!(g, m, x)
+    _jump_violation_gradient!(g, m, x; ε=ε)
     if w != 0.0 && m.obj !== nothing
         gobj = zeros(length(g))
         _objective_gradient(m, x, gobj)
@@ -575,9 +576,10 @@ end
 # Gradient of the feasibility-stage violation objective for a
 # JuMP-converted model: J'·a with a = max(cᵢ + ε, 0) on the inequality rows
 # and cᵢ on the equality rows, plus the bound-violation terms.
-function _jump_violation_gradient!(g::AbstractVector, m::IPMModel, x::AbstractVector)
+function _jump_violation_gradient!(
+    g::AbstractVector, m::IPMModel, x::AbstractVector; ε::Float64=1e-2
+)
     jm = m.jump
-    ε = 1e-2
     nineq, neq = jm.nineq, jm.neq
     gvals = zeros(nineq + neq)
     NonconvexCore.jump_constraint_values!(jm, gvals, x)
@@ -675,9 +677,10 @@ end
 # sparse rank-one terms of the active rows and the bound diagonals — the
 # dense assembly's rank-one loop is O(m·n²) and dominates the stage cost
 # on larger models.
-function _jump_violation_hessian_sparse!(m::IPMModel, x::AbstractVector, w::Float64=0.0)
+function _jump_violation_hessian_sparse!(
+    m::IPMModel, x::AbstractVector, w::Float64=0.0; ε::Float64=1e-2
+)
     jm = m.jump
-    ε = 1e-2
     n = m.n
     nineq, neq = jm.nineq, jm.neq
     gvals = zeros(nineq + neq)
@@ -750,7 +753,7 @@ function _jump_violation_hessian_sparse!(m::IPMModel, x::AbstractVector, w::Floa
     end
     if _has_native_violation_part(m)
         Hn = zeros(n, n)
-        ncl = z -> _native_violation_part(m, z)
+        ncl = z -> _native_violation_part(m, z; ε=ε)
         try
             Hn .+= value_hessian(ncl, x)
         catch
@@ -785,10 +788,9 @@ end
 # bound-violation diagonals. Assembling it column-by-column through the
 # Hessian product would cost one evaluator Hessian per column.
 function _jump_violation_hessian!(
-    H::AbstractMatrix, m::IPMModel, x::AbstractVector, w::Float64=0.0
+    H::AbstractMatrix, m::IPMModel, x::AbstractVector, w::Float64=0.0; ε::Float64=1e-2
 )
     jm = m.jump
-    ε = 1e-2
     n = m.n
     nineq, neq = jm.nineq, jm.neq
     gvals = zeros(nineq + neq)
@@ -843,7 +845,7 @@ function _jump_violation_hessian!(
         end
     end
     if _has_native_violation_part(m)
-        ncl = z -> _native_violation_part(m, z)
+        ncl = z -> _native_violation_part(m, z; ε=ε)
         try
             H .+= value_hessian(ncl, x)
         catch
@@ -864,10 +866,9 @@ end
 # rows and the bound-violation diagonals.
 function _jump_violation_hessprod!(
     y::AbstractVector, m::IPMModel, x::AbstractVector, dx::AbstractVector;
-    w::Float64=0.0,
+    w::Float64=0.0, ε::Float64=1e-2,
 )
     jm = m.jump
-    ε = 1e-2
     n = m.n
     nineq, neq = jm.nineq, jm.neq
     gvals = zeros(nineq + neq)
@@ -912,7 +913,7 @@ function _jump_violation_hessprod!(
     # the native part of the violation objective
     nji, nje = m.n_jump_ineq, m.n_jump_eq
     if _has_native_violation_part(m)
-        ncl = z -> _native_violation_part(m, z)
+        ncl = z -> _native_violation_part(m, z; ε=ε)
         try
             Hn = value_hessian(ncl, x)
             mul!(y, Hn, dx, 1.0, 1.0)
@@ -951,8 +952,7 @@ end
 # The native part of the feasibility-stage violation objective (mixed
 # models): the native inequality margin terms and the native equality
 # squares (no bounds — those are handled directly).
-function _native_violation_part(m::IPMModel, x::AbstractVector)
-    ε = 1e-2
+function _native_violation_part(m::IPMModel, x::AbstractVector; ε::Float64=1e-2)
     v = 0.0
     nji, nje = m.n_jump_ineq, m.n_jump_eq
     for (k, c) in enumerate(m.nlineqs)

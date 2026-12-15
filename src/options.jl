@@ -138,10 +138,11 @@ Options for [`IPMAlg`](@ref), constructed with keyword arguments
   into a quadratic penalty (relaxation).
 - `relaxed_penalty_rho::Real = 1e4`: penalty weight for relaxed constraints.
 - `tau::Real = 0.995`: fraction-to-the-boundary parameter.
-- `line_search::Symbol = :merit`: `:merit` (exact-penalty backtracking) or
-  `:filter` (Wächter–Biegler filter acceptance with feasibility
-  restoration). The filter is currently used by the primal-barrier path;
-  the slacked path always runs the exact-penalty backtracking search.
+- `line_search::Union{Nothing,Symbol} = nothing`: `:merit` (exact-penalty
+  backtracking) or `:filter` (Wächter–Biegler filter acceptance with
+  feasibility restoration). The default is `:filter` whenever the slacked
+  path is selected (IPOPT-style: `slacks = true`, `barrier.ineq = false`, or
+  excluded barrier labels) and `:merit` for the primal-barrier path.
 - `filter_gamma::Real = 1e-5`: the filter margin parameter (both the
   θ- and the f-switching margins).
 - `s_min::Real = 1e-8`: absolute floor used when clamping slacked
@@ -219,7 +220,7 @@ function IPMOptions(;
     relaxed_penalty_rho::Real=1e4,
     tau::Real=0.995,
     s_min::Real=1e-8,
-    line_search::Symbol=:merit,
+    line_search::Union{Nothing,Symbol}=nothing,
     filter_gamma::Real=1e-5,
     max_time::Real=Inf,
     feasibility_max_iter::Integer=200,
@@ -229,7 +230,9 @@ function IPMOptions(;
     linear_solver in (:auto, :direct, :krylov) ||
         throw(ArgumentError("linear_solver must be :auto, :direct or :krylov"))
     max_iter > 0 || throw(ArgumentError("max_iter must be positive"))
-    line_search in (:merit, :filter) ||
+    slacked_default = slacks || !barrier.ineq || !isempty(barrier.labels)
+    ls = line_search === nothing ? (slacked_default ? :filter : :merit) : line_search
+    ls in (:merit, :filter) ||
         throw(ArgumentError("line_search must be :merit or :filter"))
     return IPMOptions(
         Float64(tol),
@@ -259,7 +262,7 @@ function IPMOptions(;
         Float64(relaxed_penalty_rho),
         Float64(tau),
         Float64(s_min),
-        line_search,
+        ls,
         Float64(filter_gamma),
         Float64(max_time),
         Int(feasibility_max_iter),

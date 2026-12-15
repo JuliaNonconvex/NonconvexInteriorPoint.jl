@@ -797,7 +797,8 @@ function _sparse_kkt_cache(m::IPMModel, st::IPMState)
         entries[(a, b)] = nothing
         a != b && (entries[(b, a)] = nothing)
     end
-    Jsp = NonconvexCore.jump_jacobian(jm, st.x)
+    jr, jc = NonconvexCore.jump_jacobian_structure(jm)
+    Jsp = sparse(jr, jc, ones(length(jr)), jm.nineq + jm.neq, m.n)
     Jt = SparseMatrixCSC(Jsp')
     for i in 1:jm.nineq
         rng = nzrange(Jt, i)
@@ -846,7 +847,12 @@ function _sparse_kkt_cache(m::IPMModel, st::IPMState)
     for k in eachindex(I)
         pos[(I[k], J[k])] = k
     end
-    F = LDLFactorizations.ldl(Symmetric(sparse(I, J, ones(length(I)), N, N)))
+    # LDLFactorizations requires only the upper triangle of the symmetric
+    # matrix (row <= col); storing both triangles double-counts off-diagonals
+    iu = findall(k -> I[k] <= J[k], eachindex(I))
+    F = LDLFactorizations.ldl(
+        Symmetric(sparse(I[iu], J[iu], ones(length(iu)), N, N))
+    )
     return SparseKKTCache(I, J, pos, F, zeros(length(I)), N)
 end
 
@@ -1044,15 +1050,19 @@ end
 # per solve, ~1s at the case118 scale).
 function _scaled_kkt_csc(cache::SparseKKTCache, s::AbstractVector)
     N = cache.N
-    nnzK = length(cache.I)
+    # LDLFactorizations expects only the upper triangle (row <= col). The
+    # cache stores the full symmetric pattern for value fill/residuals; build
+    # the upper-triangle CSC here (the pattern is already column/row sorted).
+    up = [k for k in eachindex(cache.I) if cache.I[k] <= cache.J[k]]
     colptr = zeros(Int, N + 1)
-    @inbounds for k in 1:nnzK
+    @inbounds for k in up
         colptr[cache.J[k] + 1] += 1
     end
     cumsum!(colptr, colptr)
     colptr .+= 1
-    vals = cache.vals ./ s[cache.I] ./ s[cache.J]
-    return Symmetric(SparseMatrixCSC(N, N, colptr, cache.I, vals))
+    rows = Int[cache.I[k] for k in up]
+    vals = Float64[cache.vals[k] / s[cache.I[k]] / s[cache.J[k]] for k in up]
+    return Symmetric(SparseMatrixCSC(N, N, colptr, rows, vals))
 end
 
 function _ldl_truncated_solve!(sol::AbstractVector, F, rhs::AbstractVector, thresh::Float64)
@@ -1125,6 +1135,15 @@ function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Fl
                     rhs_s = st.rhs ./ s
                     sols = zeros(length(rhs_s))
                     _ldl_truncated_solve!(sols, F, rhs_s, 1e-14)
+                    # a couple of iterative-refinement steps with the same
+                    # factorization (cheap relative to refactorizing)
+                    for _ in 1:2
+                        r = rhs_s .- Ks * sols
+                        norm(r) <= 1e-12 * max(norm(rhs_s), 1.0) && break
+                        corr = zeros(length(rhs_s))
+                        _ldl_truncated_solve!(corr, F, r, 1e-14)
+                        sols .+= corr
+                    end
                     # reject numerically unreliable solves (the scaled KKT
                     # can be very ill-conditioned); escalate or fall back dense
                     relres = norm(Ks * sols - rhs_s) / max(norm(rhs_s), 1.0)
