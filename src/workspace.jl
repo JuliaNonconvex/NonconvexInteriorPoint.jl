@@ -749,15 +749,18 @@ end
 # threshold the barrier uses to switch from its smooth extension to the
 # strict barriers): every inequality below -ε and every finite bound at a
 # distance above ε.
-function _strictly_feasible_zone(m::IPMModel, x::AbstractVector)
+function _strictly_feasible_zone(m::IPMModel, x::AbstractVector; slacked::Bool=false)
     ε = 1e-6
-    for c in m.nlineqs
+    for (k, c) in enumerate(m.nlineqs)
+        slacked && !m.nlineq_barrier[k] && continue
         for ci in _vec(c(x))
             ci <= -ε || return false
         end
     end
     if m.linAineq !== nothing
-        for ci in m.linAineq * x .- m.linbineq
+        v = m.linAineq * x .- m.linbineq
+        for (i, ci) in enumerate(v)
+            slacked && !m.lin_ineq_barrier[i] && continue
             ci <= -ε || return false
         end
     end
@@ -784,15 +787,20 @@ end
 # first barrier iterations are not pinned to the boundary (a landing
 # exactly on the boundary degenerates the barrier Hessian and stalls the
 # solver).
-function _violation_objective(m::IPMModel, x::AbstractVector; ε::Float64=1e-2)
+function _violation_objective(
+    m::IPMModel, x::AbstractVector; ε::Float64=1e-2, slacked::Bool=false,
+)
     v = 0.0
-    for c in m.nlineqs
+    for (k, c) in enumerate(m.nlineqs)
+        slacked && !m.nlineq_barrier[k] && continue
         for ci in _vec(c(x))
             ci + ε > 0 && (v += (ci + ε)^2 / 2)
         end
     end
     if m.linAineq !== nothing
-        for ci in m.linAineq * x .- m.linbineq
+        vlin = m.linAineq * x .- m.linbineq
+        for (i, ci) in enumerate(vlin)
+            slacked && !m.lin_ineq_barrier[i] && continue
             ci + ε > 0 && (v += (ci + ε)^2 / 2)
         end
     end
@@ -824,11 +832,12 @@ mutable struct ViolationHessianOp
     w::Float64
     ε::Float64
     prox::Float64
+    slacked::Bool
 end
 ViolationHessianOp(
     f, x::Vector{Float64}, δ::Float64, n::Int;
-    w::Float64=0.0, ε::Float64=1e-2, prox::Float64=0.0,
-) = ViolationHessianOp(f, x, δ, n, w, ε, prox)
+    w::Float64=0.0, ε::Float64=1e-2, prox::Float64=0.0, slacked::Bool=false,
+) = ViolationHessianOp(f, x, δ, n, w, ε, prox, slacked)
 Base.size(op::ViolationHessianOp) = (op.n, op.n)
 Base.size(op::ViolationHessianOp, d::Int) = size(op)[d]
 Base.eltype(::ViolationHessianOp) = Float64
@@ -837,7 +846,9 @@ function LinearAlgebra.mul!(y, op::ViolationHessianOp, u)
     if op.f isa IPMModel
         # JuMP-converted model: the violation Hessian product comes from the
         # evaluator (the closure over the evaluator cannot be AD-traced)
-        _jump_violation_hessprod!(y, op.f, op.x, u; w=op.w, ε=op.ε, prox=op.prox)
+        _jump_violation_hessprod!(
+            y, op.f, op.x, u; w=op.w, ε=op.ε, prox=op.prox, slacked=op.slacked
+        )
     else
         hvp!(y, op.f, op.x, u)
     end
@@ -909,10 +920,21 @@ function _feasibility_stage!(
     g = similar(x)
     dx = similar(x)
     restarts = 0
+    # Levenberg-Marquardt regularization carried across sparse Newton steps:
+    # the violation Hessian is indefinite near infeasible starts (nonzero
+    # constraint multipliers), so start from the previous successful shift
+    # (scaled down one order) and escalate until the sparse Cholesky succeeds
+    # instead of falling back to a costly MINRES solve.
+    δ_sparse = 1e-10
     for iter in 1:max_iter
         time() > deadline && return nothing
         m.counter[] += 1 + length(m.nlineqs) + length(m.nleqs)
-        if m.jump !== nothing
+        Hs_pre = nothing
+        if m.jump !== nothing && m.n > 512
+            Hs_pre = _jump_stage_gradient_hessian_sparse!(
+                g, m, x, wstage; ε=ε, x_ref=x_ref, prox=prox
+            )
+        elseif m.jump !== nothing
             _jump_stage_gradient!(g, m, x, wstage; ε=ε, x_ref=x_ref, prox=prox)
         else
             _, gr = value_gradient(f!, x)
@@ -922,14 +944,14 @@ function _feasibility_stage!(
         # regularized Newton direction: (H + δI) dx = -g
         δ = 1e-10
         solved = false
-        # Dense fast path for small problems: assemble the violation Hessian
-        # through the (evaluator-based) Hessian products once and solve the
-        # regularized system directly — MINRES needs hundreds of operator
-        # applications per Newton step (each an evaluator Hessian product),
-        # which dominates the stage cost on small models.
+        # Large JuMP-converted models: sparse regularized Cholesky on the
+        # evaluator's sparse violation Hessian. Escalate the shift until the
+        # factorization is positive definite; the inner refinement is handled
+        # by CHOLMOD directly.
         if m.jump !== nothing && m.n > 512
-            Hs = _jump_violation_hessian_sparse!(m, x, wstage; ε=ε, prox=prox)
-            for retry in 1:7
+            Hs = Hs_pre
+            δ = δ_sparse
+            for retry in 1:30
                 okd = try
                     F = cholesky(Symmetric(Hs) + δ * I)
                     ldiv!(dx, F, .-g)
@@ -938,6 +960,7 @@ function _feasibility_stage!(
                     false
                 end
                 if okd
+                    δ_sparse = max(1e-10, δ * 1e-2)
                     solved = true
                     break
                 end
@@ -1022,9 +1045,23 @@ function _feasibility_stage!(
         if stop_tol !== nothing
             viol = _raw_violation_max(m, x)
             viol <= stop_tol && return nothing
-        elseif fθ(x) <= (m.jump !== nothing ? 1e-6 : 1e-12) &&
-            (m.linAeq === nothing || maximum(abs, m.linAeq * x .- m.linbeq) <= 1e-8)
-            return nothing
+        else
+            # JuMP-converted models keep the 1e-6 stage polish; the linear
+            # equality/pin residual can plateau just above the old 1e-8
+            # threshold (around 3e-8 on case118), so allow up to max(tol,
+            # 1e-7) there. Generic AD-traced models keep their tighter polish.
+            if m.jump !== nothing
+                stage_tol = max(100 * opts.tol, 1e-6)
+                lin_tol = max(opts.tol, 1e-7)
+            else
+                stage_tol = 1e-12
+                lin_tol = 1e-8
+            end
+            if fθ(x) <= stage_tol &&
+                (m.linAeq === nothing ||
+                 maximum(abs, m.linAeq * x .- m.linbeq) <= lin_tol)
+                return nothing
+            end
         end
     end
     return nothing
