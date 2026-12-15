@@ -67,13 +67,27 @@ end
 function optimize!(workspace::IPMWorkspace)
     m = workspace.ipm
     opts = workspace.options
-    if opts.slacks || any_ineq_slacked(m)
-        return _ipm_solve_slacked!(m, opts, workspace.x0)
+    t0 = time()
+    res = if opts.slacks || any_ineq_slacked(m)
+        _ipm_solve_slacked!(m, opts, workspace.x0)
+    elseif opts.inner === nothing
+        _ipm_solve!(m, opts; x0=workspace.x0)
+    else
+        _ipm_solve_inner!(m, opts, workspace.x0)
     end
-    if opts.inner === nothing
-        return _ipm_solve!(m, opts; x0=workspace.x0)
+    # do not leak temporary bound relaxations or function scaling into
+    # subsequent solves on the same workspace/model
+    _reset_bounds!(m)
+    _reset_function_scaling!(m)
+    elapsed = time() - t0
+    if res isa IPMResult
+        return IPMResult(
+            res.minimizer, res.minimum, res.status, res.fcalls, res.iterations,
+            res.duals, res.slacks, res.residuals, res.reason, res.barrier_mu,
+            elapsed,
+        )
     end
-    return _ipm_solve_inner!(m, opts, workspace.x0)
+    return res
 end
 
 # ---------------------------------------------------------------------------
@@ -106,6 +120,11 @@ function _can_use_sparse_kkt(m::IPMModel, opts::IPMOptions; slacked::Bool=false)
     isempty(m.relaxed_eqs) || return false
     isempty(m.relaxed_ineqs) || return false
     m.linAineq === nothing || return false
+    if slacked && any(m.nlineq_barrier)
+        # barriered rows need extra rank-one barrier Hessian terms outside
+        # the cached slacked pattern; the generic sparse/dense paths handle them
+        return false
+    end
     return true
 end
 
@@ -404,8 +423,11 @@ function _newton_barrier_step!(
     # --- KKT solve ---
     fill_rhs!(st, m, st.gf)
     ok = if mode === :direct
-        if _can_use_sparse_kkt(m, opts) && st.n + st.mE > 600
+        if st.n + st.mE > 600 && _can_use_sparse_kkt(m, opts)
             solve_kkt_sparse!(st, m, opts) || solve_kkt_dense!(st, m, opts)
+        elseif st.n + st.mE > 600 &&
+            _can_use_generic_sparse_kkt(m, opts; slacked=false)
+            solve_kkt_sparse_generic!(st, m, opts) || solve_kkt_dense!(st, m, opts)
         else
             solve_kkt_dense!(st, m, opts)
         end
@@ -620,7 +642,7 @@ function _outer_update!(m::IPMModel, st::IPMState, opts::IPMOptions, iter::Int, 
         "iter $iter: mu = $(st.mu), primal_inf = $primal_inf, dual = $dual_inf, f = $(st.f)",
     )
     if time() - t0 > opts.max_time
-        return (:max_iter, dual_inf, primal_inf)
+        return (:time_limit, dual_inf, primal_inf)
     end
     return (:continue, dual_inf, primal_inf)
 end
@@ -657,6 +679,8 @@ const _INNER_FAILED_STATUSES = (
 
 function _ipm_solve_inner!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     _reset_function_scaling!(m)
+    _reset_bounds!(m)
+    m.strict[] = false
     t0 = time()
     x = _init_x!(copy(x0), m, opts)
     for (k, (c, set, em)) in enumerate(m.setcons)
@@ -670,13 +694,16 @@ function _ipm_solve_inner!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     # feasibility stage for infeasible starts
     if !_strictly_feasible_zone(m, x)
         opts.verbose && println("feasibility stage: restoring feasibility")
-        _feasibility_stage!(m, x, opts)
+        _feasibility_stage!(m, x, opts; deadline=t0 + opts.max_time)
     end
     mu = opts.mu_init
     st = IPMState(m, x, mu)
     mu_ref = Ref(st.mu)
     sub = _barrier_submodel(m, opts, mu_ref)
     for iter in 1:opts.max_iter
+        if time() - t0 > opts.max_time
+            return _final_result(m, st, :time_limit, iter, opts)
+        end
         # solve the barrier problem at st.mu with the inner optimizer
         mu_ref[] = st.mu
         r = if opts.inner_options === nothing
@@ -796,9 +823,12 @@ mutable struct ViolationHessianOp
     n::Int
     w::Float64
     ε::Float64
+    prox::Float64
 end
-ViolationHessianOp(f, x::Vector{Float64}, δ::Float64, n::Int; w::Float64=0.0, ε::Float64=1e-2) =
-    ViolationHessianOp(f, x, δ, n, w, ε)
+ViolationHessianOp(
+    f, x::Vector{Float64}, δ::Float64, n::Int;
+    w::Float64=0.0, ε::Float64=1e-2, prox::Float64=0.0,
+) = ViolationHessianOp(f, x, δ, n, w, ε, prox)
 Base.size(op::ViolationHessianOp) = (op.n, op.n)
 Base.size(op::ViolationHessianOp, d::Int) = size(op)[d]
 Base.eltype(::ViolationHessianOp) = Float64
@@ -807,12 +837,33 @@ function LinearAlgebra.mul!(y, op::ViolationHessianOp, u)
     if op.f isa IPMModel
         # JuMP-converted model: the violation Hessian product comes from the
         # evaluator (the closure over the evaluator cannot be AD-traced)
-        _jump_violation_hessprod!(y, op.f, op.x, u; w=op.w, ε=op.ε)
+        _jump_violation_hessprod!(y, op.f, op.x, u; w=op.w, ε=op.ε, prox=op.prox)
     else
         hvp!(y, op.f, op.x, u)
     end
     y .+= op.δ .* u
     return y
+end
+
+# Raw maximum constraint/bound/set violation (unscaled), used for
+# restoration exit criteria and result diagnostics.
+function _raw_violation_max(m::IPMModel, x::AbstractVector)
+    cE = zeros(mE(m))
+    cI = zeros(mI(m))
+    eval_nonlinear_cons!(cE, cI, m, x)
+    eval_linear_cons!(cE, cI, m, x)
+    bviol = 0.0
+    @inbounds for i in 1:m.n
+        m.fixed_bounds[i] && continue
+        isfinite(m.xl[i]) && (bviol = max(bviol, m.xl[i] - x[i]))
+        isfinite(m.xu[i]) && (bviol = max(bviol, x[i] - m.xu[i]))
+    end
+    return max(
+        isempty(cE) ? 0.0 : maximum(abs, cE),
+        isempty(cI) ? 0.0 : maximum(v -> max(v, 0.0), cI),
+        max(bviol, 0.0),
+        _set_violation(m, x),
+    )
 end
 
 # Feasibility stage: run before the barrier iterations when the initial
@@ -823,29 +874,46 @@ end
 # iterations (the C¹-extended barrier then continues from wherever the
 # stage left off).
 function _feasibility_stage!(
-    m::IPMModel, x::Vector{Float64}, opts::IPMOptions; slacked::Bool=false
+    m::IPMModel, x::Vector{Float64}, opts::IPMOptions; slacked::Bool=false,
+    max_iter::Int=opts.feasibility_max_iter,
+    x_ref::Union{Nothing,AbstractVector}=nothing,
+    prox::Float64=0.0,
+    objective_weight::Union{Nothing,Float64}=nothing,
+    margin::Union{Nothing,Float64}=nothing,
+    stop_tol::Union{Nothing,Float64}=nothing,
+    deadline::Float64=Inf,
 )
-    opts.feasibility_max_iter > 0 || return nothing
-    _strictly_feasible_zone(m, x) && return nothing
+    max_iter > 0 || return nothing
+    _strictly_feasible_zone(m, x) && stop_tol === nothing && return nothing
     # a weak objective pull on the violation minimization: the pure
     # violation measure can land in a poor feasible basin (the stage IS the
     # basin-chooser for infeasible starts); the weight is small enough to
     # leave the feasibility dynamics intact. For the slacked path the
     # original inequalities are absorbed by slacks, so only the constraint
     # residuals matter and the margin must not bias active constraints.
-    wstage = slacked ? opts.slacked_feasibility_objective_weight :
-        opts.feasibility_objective_weight
-    ε = slacked ? opts.slacked_feasibility_margin : opts.feasibility_margin
+    wstage = objective_weight === nothing ?
+        (slacked ? opts.slacked_feasibility_objective_weight :
+         opts.feasibility_objective_weight) : objective_weight
+    ε = margin === nothing ?
+        (slacked ? opts.slacked_feasibility_margin : opts.feasibility_margin) : margin
     fθ = z -> _violation_objective(m, z; ε=ε)
-    f! = z -> fθ(z) + wstage * m.obj_scale * (m.obj === nothing ? 0.0 : Float64(m.obj(z)))
+    f! = z -> begin
+        val = fθ(z) + wstage * m.obj_scale *
+            (m.obj === nothing ? 0.0 : Float64(m.obj(z)))
+        if x_ref !== nothing && prox != 0.0
+            val += 0.5 * prox * sum(abs2, z .- x_ref)
+        end
+        val
+    end
     xt = similar(x)
     g = similar(x)
     dx = similar(x)
     restarts = 0
-    for iter in 1:opts.feasibility_max_iter
+    for iter in 1:max_iter
+        time() > deadline && return nothing
         m.counter[] += 1 + length(m.nlineqs) + length(m.nleqs)
         if m.jump !== nothing
-            _jump_stage_gradient!(g, m, x, wstage; ε=ε)
+            _jump_stage_gradient!(g, m, x, wstage; ε=ε, x_ref=x_ref, prox=prox)
         else
             _, gr = value_gradient(f!, x)
             gr === nothing && return nothing
@@ -860,7 +928,7 @@ function _feasibility_stage!(
         # applications per Newton step (each an evaluator Hessian product),
         # which dominates the stage cost on small models.
         if m.jump !== nothing && m.n > 512
-            Hs = _jump_violation_hessian_sparse!(m, x, wstage; ε=ε)
+            Hs = _jump_violation_hessian_sparse!(m, x, wstage; ε=ε, prox=prox)
             for retry in 1:7
                 okd = try
                     F = cholesky(Symmetric(Hs) + δ * I)
@@ -877,7 +945,9 @@ function _feasibility_stage!(
             end
         end
         if m.jump !== nothing && m.n <= 512
-            Hd = _jump_violation_hessian!(Matrix{Float64}(undef, m.n, m.n), m, x, wstage; ε=ε)
+            Hd = _jump_violation_hessian!(
+                Matrix{Float64}(undef, m.n, m.n), m, x, wstage; ε=ε, prox=prox
+            )
             for retry in 1:7
                 okd = try
                     F = cholesky!(Symmetric(Hd) + δ * I)
@@ -899,7 +969,7 @@ function _feasibility_stage!(
             # loop must not fall back to the closure operator for them.
             for _ in 1:7
                 op = if m.jump !== nothing
-                    ViolationHessianOp(m, x, δ, m.n; w=wstage, ε=ε)
+                    ViolationHessianOp(m, x, δ, m.n; w=wstage, ε=ε, prox=prox)
                 else
                     ViolationHessianOp(f!, x, δ, m.n)
                 end
@@ -949,7 +1019,10 @@ function _feasibility_stage!(
         # 1e-12 polish of the historical behavior. The fixed-variable pins
         # are exact equalities (no margin): a loose stop leaves them off
         # the pin by ~1e-3, which the barrier cannot recover from.
-        if fθ(x) <= (m.jump !== nothing ? 1e-6 : 1e-12) &&
+        if stop_tol !== nothing
+            viol = _raw_violation_max(m, x)
+            viol <= stop_tol && return nothing
+        elseif fθ(x) <= (m.jump !== nothing ? 1e-6 : 1e-12) &&
             (m.linAeq === nothing || maximum(abs, m.linAeq * x .- m.linbeq) <= 1e-8)
             return nothing
         end
@@ -986,6 +1059,8 @@ end
 
 function _ipm_solve!(m::IPMModel, opts::IPMOptions; x0::Vector{Float64}=m.x0)
     _reset_function_scaling!(m)
+    _reset_bounds!(m)
+    m.strict[] = false
     n = m.n
     mode = _solver_mode(m, opts)
     if mode === :direct
@@ -1013,7 +1088,7 @@ function _ipm_solve!(m::IPMModel, opts::IPMOptions; x0::Vector{Float64}=m.x0)
     # feasibility stage for infeasible starts (inequalities/bounds/equalities)
     if !_strictly_feasible_zone(m, x)
         opts.verbose && println("feasibility stage: restoring feasibility")
-        _feasibility_stage!(m, x, opts)
+        _feasibility_stage!(m, x, opts; deadline=t0 + opts.max_time)
     end
     st = IPMState(m, x, opts.mu_init)
     _lsq_equality_multipliers!(st, m, opts)
@@ -1029,6 +1104,9 @@ function _ipm_solve!(m::IPMModel, opts::IPMOptions; x0::Vector{Float64}=m.x0)
     fhist = fill(Inf, 5)
 
     for iter in 1:opts.max_iter
+        if time() - t0 > opts.max_time
+            return _final_result(m, st, :time_limit, iter, opts)
+        end
         # inner Newton: solve the barrier problem at st.mu
         kkt_inf = Inf
         primal_inf = Inf
@@ -1037,6 +1115,9 @@ function _ipm_solve!(m::IPMModel, opts::IPMOptions; x0::Vector{Float64}=m.x0)
         prev_f = st.f
         inner_stalled = false
         for _ in 1:opts.inner_max_iter
+            if time() - t0 > opts.max_time
+                return _final_result(m, st, :time_limit, iter, opts)
+            end
             status, kkt_inf, primal_inf = _newton_barrier_step!(m, st, opts, mode, xt)
             status === :ok || break
             kkt_inf <= opts.theta_mu * st.mu && break # barrier problem solved
@@ -1148,102 +1229,195 @@ end
 # objective gradient is then representable, signs aside), and the sign
 # constraints are exactly what distinguishes a KKT point from an arbitrary
 # feasible point.
+# Sparse full constraint Jacobian in the layout [inequalities; equalities]
+# matching _full_jacobian (used by the projected-stationarity certificate).
+function _full_jacobian_sparse(m::IPMModel, x::AbstractVector)
+    nji, nje = m.jump === nothing ? (0, 0) : (m.n_jump_ineq, m.n_jump_eq)
+    parts = SparseMatrixCSC{Float64,Int}[]
+    if m.jump !== nothing
+        Jj = NonconvexCore.jump_jacobian(m.jump, x)
+        if nji > 0
+            push!(parts, Jj[1:m.jump.nineq, :])
+        end
+    end
+    for c in m.nlineqs[(nji > 0 ? 2 : 1):end]
+        _, J = value_jacobian(c, x)
+        push!(parts, sparse(J))
+    end
+    m.linAineq !== nothing && push!(parts, m.linAineq)
+    if m.jump !== nothing && nje > 0
+        Jj = NonconvexCore.jump_jacobian(m.jump, x)
+        push!(parts, Jj[(m.jump.nineq + 1):(m.jump.nineq + m.jump.neq), :])
+    end
+    for c in m.nleqs[(nje > 0 ? 2 : 1):end]
+        _, J = value_jacobian(c, x)
+        push!(parts, sparse(J))
+    end
+    m.linAeq !== nothing && push!(parts, m.linAeq)
+    isempty(parts) && return spzeros(0, m.n)
+    return reduce(vcat, parts)
+end
+
+# Projected stationarity residual: min_λ ‖∇f + P'λ‖∞ with P = [J; E_a],
+# the constraint Jacobian plus the near-active bound rows, subject to
+# λ ≥ 0 on the inequality and bound rows (the equality multipliers are
+# free). The nonnegative-least-squares residual is the correct testable
+# quantity: an unconstrained projection is vacuous when rank(J) = n (every
+# objective gradient is then representable, signs aside), and the sign
+# constraints are exactly what distinguishes a KKT point from an arbitrary
+# feasible point. Sparse assembly avoids dense N×N normal equations on the
+# large OPF cases.
 function _projected_dual(m::IPMModel, x::AbstractVector, r::AbstractVector)
-    J = _full_jacobian(m, x)
+    J = _full_jacobian_sparse(m, x)
     nineq = mI(m)
-    # Only active inequalities may carry nonzero multipliers in a KKT
-    # certificate; including inactive rows makes the projection vacuous
-    # whenever the constraint gradients span R^n.
     cE = zeros(mE(m))
     cI = zeros(mI(m))
     eval_nonlinear_cons!(cE, cI, m, x)
     eval_linear_cons!(cE, cI, m, x)
     active_ineq = [i for i in 1:nineq if cI[i] >= -1e-6]
-    rows = Matrix{Float64}[]
-    isempty(active_ineq) || push!(rows, J[active_ineq, :])
-    if size(J, 1) > nineq
-        push!(rows, J[(nineq + 1):end, :])
+    parts = SparseMatrixCSC{Float64,Int}[]
+    if !isempty(active_ineq)
+        if size(J, 1) >= maximum(active_ineq)
+            push!(parts, J[active_ineq, :])
+        end
     end
-    bndrows = Int[]
+    meq = max(size(J, 1) - nineq, 0)
+    if meq > 0 && size(J, 1) >= nineq + meq
+        push!(parts, J[(nineq + 1):(nineq + meq), :])
+    end
+    # near-active bound rows: sparse identity rows with ±1 entries
+    bi = Int[]
+    bj = Int[]
+    bv = Float64[]
+    nact_b = 0
     for i in 1:m.n
         m.fixed_bounds[i] && continue
         btol = 1e-6 * max(1.0, abs(x[i]))
-        # lower bound: violation xl_i - x_i <= 0 has Jacobian -e_i
         if isfinite(m.xl[i]) && x[i] - m.xl[i] <= btol
-            row = zeros(1, m.n)
-            row[1, i] = -1.0
-            push!(rows, row)
-            push!(bndrows, i)
+            nact_b += 1
+            push!(bi, nact_b); push!(bj, i); push!(bv, -1.0)
         end
-        # upper bound: violation x_i - xu_i <= 0 has Jacobian +e_i
         if isfinite(m.xu[i]) && m.xu[i] - x[i] <= btol
-            row = zeros(1, m.n)
-            row[1, i] = 1.0
-            push!(rows, row)
-            push!(bndrows, i)
+            nact_b += 1
+            push!(bi, nact_b); push!(bj, i); push!(bv, 1.0)
         end
     end
-    isempty(rows) && return maximum(abs, r; init=0.0)
-    P = reduce(vcat, rows)
+    if nact_b > 0
+        push!(parts, sparse(bi, bj, bv, nact_b, m.n))
+    end
+    isempty(parts) && return maximum(abs, r; init=0.0)
+    P = reduce(vcat, parts)
     nact = length(active_ineq)
-    meq = size(J, 1) - nineq
-    nb = length(bndrows)
-    # active inequalities: λ ≥ 0, equalities free, near-active bounds ≥ 0
+    nb = nact_b
     lb = vcat(fill(0.0, nact), fill(-Inf, meq), fill(0.0, nb))
-    G = P * P' + 1e-10 * I
-    b = P * r
+    # row-normalize the projection constraints: the different constraint
+    # families (power-flow rows, bounds, scaled rows) have norms spanning
+    # many orders of magnitude; normalizing rows leaves the feasible span
+    # unchanged (a positive rescaling of multipliers) and keeps the normal
+    # equations well conditioned.
+    rn = vec(sum(abs2, P; dims=2))
+    rscale = [v > 0.0 ? 1.0 / sqrt(v) : 1.0 for v in rn]
+    Pn = Diagonal(rscale) * P
+    G = Pn * Pn'
+    b = Pn * r
+    if length(lb) == 0
+        return maximum(abs, r; init=0.0)
+    end
     # the stationarity residual is r + P'λ, so the unconstrained multipliers
     # are λ = -(PP')⁻¹(P r); the sign constraints apply to these λ
-    λ = -(G \ b)
+    # a pivoted sparse LU on the unregularized normal equations is much
+    # more accurate than a regularized Cholesky for the huge multipliers of
+    # nearly-degenerate active sets (λ ~ 1e6 on the OPF cases)
+    _gsolve! = (M, rhs) -> begin
+        v = try
+            F = lu(M; check=false)
+            F \ rhs
+        catch
+            nothing
+        end
+        if v === nothing || !all(isfinite, v)
+            v = try
+                F = lu(M + 1e-12 * I; check=false)
+                F \ rhs
+            catch
+                zeros(length(rhs))
+            end
+        end
+        return v
+    end
+    λ = -_gsolve!(G, b)
     active = λ .< lb
-    for _ in 1:10
+    for _ in 1:20
         any(active) || break
         free = .!active
-        Gf = G[free, free]
-        λf = -(Gf \ (b[free] + G[free, active] * lb[active]))
-        λ[free] .= λf
+        if any(free)
+            Gf = G[free, free]
+            rhs = b[free] + G[free, active] * lb[active]
+            λ[free] .= -_gsolve!(Gf, rhs)
+        end
         λ[active] .= lb[active]
         activem = λ .< lb .- 1e-12
         activem == active && break
         active = activem
     end
-    rp = r + P' * λ
+    rp = r + Pn' * λ
     return maximum(abs, rp)
 end
 
 function _final_result(
-    m::IPMModel, st::IPMState, status::Symbol, iterations::Int, opts::IPMOptions
+    m::IPMModel, st::IPMState, status::Symbol, iterations::Int, opts::IPMOptions;
+    reason::Union{Nothing,Symbol}=nothing,
 )
+    primal_inf = max(
+        isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
+        isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
+        _set_violation(m, st.x),
+    )
+    rstat = copy(st.gf)
+    _jteq_λ!(rstat, m, st.x, st.lamE)
+    dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
+    gf_true = zeros(m.n)
+    _objective_gradient(m, st.x, gf_true)
+    m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
+    dual_proj = _projected_dual(m, st.x, gf_true)
+    proj_scale = max(1.0, maximum(abs, gf_true; init = 0.0))
+    proj_tol = max(
+        opts.projected_dual_factor * opts.tol * proj_scale,
+        opts.projected_dual_tolerance,
+    )
     # Practical-convergence upgrade: the endgame can stall the μ schedule or
     # the line search at a point that is already primal-feasible and
     # stationarity-close; report it as converged instead of a failure.
+    upgraded = false
     if status in (:diverged, :max_iter)
-        primal_inf = max(
-            isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
-            isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
-            _set_violation(m, st.x),
-        )
-        rstat = copy(st.gf)
-        _jteq_λ!(rstat, m, st.x, st.lamE)
-        dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
-        # the projected test uses the true objective gradient: the barrier
-        # terms in gf are implied multipliers that the NNLS must not
-        # double-count
-        gf_true = zeros(m.n)
-        _objective_gradient(m, st.x, gf_true)
-        m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
-        dual_proj = _projected_dual(m, st.x, gf_true)
-        # both dual certificates must hold: the projected-dual fit alone can
-        # pass at a point whose barrier stationarity residual is still large
-        # (seen on the OPF case 118, ~4% above the optimum)
-        scale = max(1.0, isempty(st.gf) ? 0.0 : maximum(abs, st.gf))
-        if primal_inf <= max(100 * opts.tol, 1e-6) &&
-            dual_proj <= max(100 * opts.tol * scale, 1e-4)
+        if primal_inf <= max(100 * opts.tol, 1e-6) && dual_proj <= proj_tol
             status = :converged
+            upgraded = true
         end
     end
     fmin = m.obj === nothing ? 0.0 : Float64(m.obj(st.x))
-    return IPMResult(copy(st.x), fmin, status, m.counter[], iterations)
+    reason_final = if reason !== nothing
+        reason
+    elseif status === :converged
+        upgraded ? :acceptable : :optimal
+    elseif status === :diverged
+        :restoration_failed
+    else
+        status
+    end
+    duals = (; equality = copy(st.lamE))
+    residuals = (;
+        primal_inf,
+        dual_inf,
+        projected_dual_inf = dual_proj,
+        complementarity = NaN,
+        barrier_mu = st.mu,
+        scaled = false,
+    )
+    return IPMResult(
+        copy(st.x), fmin, status, m.counter[], iterations,
+        duals, Float64[], residuals, reason_final, st.mu, 0.0,
+    )
 end
 
 # Step bound from the variable bounds (fraction-to-the-boundary). The bounds

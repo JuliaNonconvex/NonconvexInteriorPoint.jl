@@ -62,3 +62,76 @@
     mul!(y, op, u)
     @test y ≈ ss.K * u atol = 1e-10
 end
+
+@testitem "Regression: slacked diagnostics, filter management, restoration and mixed sparse blocks" begin
+    using NonconvexInteriorPoint, NonconvexCore, JuMP, SparseArrays, LinearAlgebra
+    const N = NonconvexInteriorPoint
+
+    # filter dominance/capacity and sorted insertion
+    F = Tuple{Float64,Float64}[]
+    N._slacked_filter_add!(F, 1.0, 10.0, 0.999, 1e-8)
+    @test length(F) == 1
+    # a dominated pair is not inserted
+    N._slacked_filter_add!(F, 1.0, 10.0, 0.999, 1e-8)
+    @test length(F) == 1
+    # an improving pair removes the dominated entry
+    N._slacked_filter_add!(F, 0.5, 5.0, 0.999, 1e-8)
+    @test length(F) == 1 && F[1][1] == 0.5
+    # capacity drops the largest-infeasibility entry and reports it
+    dropped = N._slacked_filter_add!(F, 2.0, 1.0, 0.999, 1e-8, 1)
+    @test isfinite(dropped) && length(F) == 1 && F[1][1] == 0.5
+    @test !N._slacked_filter_acceptable(F, 0.6, 5.1, 0.999, 1e-8)
+
+    # structured result diagnostics and time-limit status on a slacked model
+    jm = JuMP.Model()
+    @variable(jm, -5.0 <= x[1:2] <= 5.0, start=0.1)
+    @objective(jm, Min, (x[1] - 1.0)^2 + (x[2] - 2.0)^2)
+    @constraint(jm, x[1] + x[2] >= 2.0)
+    dm = DictModel(jm)
+    x0 = NonconvexCore.getinit(dm)
+    r = optimize(dm, IPMAlg(), x0; options=IPMOptions(slacks=true))
+    @test r.status == :converged
+    @test r.reason in (:optimal, :acceptable)
+    @test hasproperty(r.duals, :equality) && hasproperty(r.duals, :inequality)
+    @test hasproperty(r.duals, :lower_bounds) && hasproperty(r.duals, :upper_bounds)
+    @test length(r.slacks) == length(r.duals.inequality)
+    @test r.residuals.primal_inf <= 1e-6
+    @test r.residuals.projected_dual_inf <= 1e-4
+    @test r.residuals.complementarity <= 1e-8
+    @test r.elapsed >= 0.0
+    rt = optimize(dm, IPMAlg(), x0; options=IPMOptions(slacks=true, max_time=0.0))
+    @test rt.status == :time_limit && rt.reason == :time_limit
+    rr = N.IPMResult([1.0], 2.0, :converged, 3, 4)
+    @test rr.status == :converged && rr.reason == :optimal && rr.elapsed == 0.0
+
+    # bound relaxation is restored by the reset helper (no state leaks)
+    vm, _, _ = NonconvexCore.tovecmodel(dm, x0)
+    opts = IPMOptions(slacks=true, adaptive_tau=true, watchdog_shortened_iterations_trigger=2)
+    m = N.build_ipm_model(vm, opts)
+    N._relax_bounds_around!(m, [5.0 - 1e-15, -5.0 + 1e-15], 1e-3)
+    @test m.xl != m.xl_orig || m.xu != m.xu_orig
+    N._reset_bounds!(m)
+    @test m.xl == m.xl_orig && m.xu == m.xu_orig
+    N._reset_function_scaling!(m)
+    @test m.obj_scale == 1.0 && isempty(m.con_scale)
+
+    # mixed JuMP/native model: the generic sparse slacked blocks must match
+    # the dense assembly and stay sparse
+    jm2 = JuMP.Model()
+    @variable(jm2, -5.0 <= y[1:2] <= 5.0, start=0.5)
+    @objective(jm2, Min, y[1]^2 + y[2]^2)
+    @constraint(jm2, y[1]^2 + y[2] <= 3.0)
+    dm2 = DictModel(jm2)
+    add_eq_constraint!(dm2, z -> [z[:y][1] + 2.0 * z[:y][2] - 1.0])
+    vm2, _, _ = NonconvexCore.tovecmodel(dm2, NonconvexCore.getinit(dm2))
+    m2 = N.build_ipm_model(vm2, IPMOptions(slacks=true))
+    st = N.SlackedState(m2, [0.5, 0.5], [0.5], 0.1)
+    N.assemble_slacked_jacobian!(st, m2)
+    Jgen = N._slacked_jacobian_sparse_any(m2, st.x)
+    @test Jgen isa SparseMatrixCSC
+    @test Matrix(Jgen) ≈ st.J atol = 1e-12
+    Hd = N._assemble_slacked_hessian_dense!(zeros(2, 2), m2, st, IPMOptions(slacks=true))
+    Hs = N._slacked_hessian_sparse_generic(m2, st, IPMOptions(slacks=true))
+    @test Hs isa SparseMatrixCSC
+    @test Matrix(Hs) ≈ Hd atol = 1e-10
+end

@@ -155,6 +155,29 @@ Options for [`IPMAlg`](@ref), constructed with keyword arguments
 - `switching_delta::Real = 1.0`, `switching_merit_exponent::Real = 2.3`,
   `switching_infeasibility_exponent::Real = 1.1`: switching-condition
   parameters of the slacked filter line search.
+- `filter_capacity::Int = 0` (unlimited), `filter_ubd_raise_trigger::Int =
+  3`, `filter_ubd_max_raises::Int = 4`,
+  `filter_reset_iteration_threshold::Int = 5`,
+  `max_number_filter_resets::Int = 5`, `filter_merit_max_increase::Real =
+  5.0`: Wächter–Biegler filter management (capacity/upper-bound raise,
+  filter reset after consecutive filter rejections, and IPOPT's `obj_max_inc`
+  guard against astronomical merit increases).
+- `watchdog_shortened_iterations_trigger::Int = 10`,
+  `watchdog_max_trial_iterations::Int = 3`, `tiny_step_factor::Real =
+  10.0`: watchdog and tiny-step parameters (the tiny-step test uses
+  `tiny_step_factor * eps()`) of the line search (0 disables
+  the watchdog).
+- `adaptive_tau::Bool = true`, `tau_min::Real = 0.99`: use the IPOPT/Uno
+  adaptive fraction-to-the-boundary rule `max(tau_min, 1 - mu)` on the
+  slacked filter path; the fixed `tau` is still used when disabled or on
+  the merit path.
+- `max_restorations::Int = 5`, `restoration_max_iter::Int = 50`,
+  `restoration_prox_weight::Real = 1e-8`,
+  `restoration_reduction_factor::Real = 0.9`: elastic feasibility
+  restoration parameters used when the slacked filter line search fails.
+- `projected_dual_factor::Real = 100.0`,
+  `projected_dual_tolerance::Real = 1e-4`: acceptance multiplier and absolute
+  floor for the projected-stationarity fallback certificate.
 - `function_scaling::Bool = true`: enable IPOPT-style gradient-based
   objective/constraint scaling on the pure evaluator slacked filter path.
 - `scale_duals_with_step_length::Bool = true`: scale the constraint-dual
@@ -227,6 +250,23 @@ struct IPMOptions
     feasibility_objective_weight::Float64
     slacked_feasibility_margin::Float64
     slacked_feasibility_objective_weight::Float64
+    adaptive_tau::Bool
+    tau_min::Float64
+    filter_capacity::Int
+    filter_ubd_raise_trigger::Int
+    filter_ubd_max_raises::Int
+    filter_reset_iteration_threshold::Int
+    max_number_filter_resets::Int
+    filter_merit_max_increase::Float64
+    watchdog_shortened_iterations_trigger::Int
+    watchdog_max_trial_iterations::Int
+    tiny_step_factor::Float64
+    max_restorations::Int
+    restoration_max_iter::Int
+    restoration_prox_weight::Float64
+    restoration_reduction_factor::Float64
+    projected_dual_factor::Float64
+    projected_dual_tolerance::Float64
 end
 function IPMOptions(;
     tol::Real=1e-8,
@@ -277,6 +317,23 @@ function IPMOptions(;
     feasibility_objective_weight::Real=1e-8,
     slacked_feasibility_margin::Real=1e-5,
     slacked_feasibility_objective_weight::Real=1e-11,
+    adaptive_tau::Bool=true,
+    tau_min::Real=0.99,
+    filter_capacity::Integer=0,
+    filter_ubd_raise_trigger::Integer=3,
+    filter_ubd_max_raises::Integer=4,
+    filter_reset_iteration_threshold::Integer=5,
+    max_number_filter_resets::Integer=5,
+    filter_merit_max_increase::Real=5.0,
+    watchdog_shortened_iterations_trigger::Integer=10,
+    watchdog_max_trial_iterations::Integer=3,
+    tiny_step_factor::Real=10.0,
+    max_restorations::Integer=5,
+    restoration_max_iter::Integer=50,
+    restoration_prox_weight::Real=1e-8,
+    restoration_reduction_factor::Real=0.9,
+    projected_dual_factor::Real=100.0,
+    projected_dual_tolerance::Real=1e-4,
 )
     linear_solver in (:auto, :direct, :krylov) ||
         throw(ArgumentError("linear_solver must be :auto, :direct or :krylov"))
@@ -334,6 +391,23 @@ function IPMOptions(;
         Float64(feasibility_objective_weight),
         Float64(slacked_feasibility_margin),
         Float64(slacked_feasibility_objective_weight),
+        adaptive_tau,
+        Float64(tau_min),
+        Int(filter_capacity),
+        Int(filter_ubd_raise_trigger),
+        Int(filter_ubd_max_raises),
+        Int(filter_reset_iteration_threshold),
+        Int(max_number_filter_resets),
+        Float64(filter_merit_max_increase),
+        Int(watchdog_shortened_iterations_trigger),
+        Int(watchdog_max_trial_iterations),
+        Float64(tiny_step_factor),
+        Int(max_restorations),
+        Int(restoration_max_iter),
+        Float64(restoration_prox_weight),
+        Float64(restoration_reduction_factor),
+        Float64(projected_dual_factor),
+        Float64(projected_dual_tolerance),
     )
 end
 

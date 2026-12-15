@@ -32,11 +32,9 @@ mutable struct SlackedState
     f::Float64
     mu::Float64
     last_E::Float64 # previous barrier KKT error (stagnation detection)
-    K::Matrix{Float64}
+    K::Matrix{Float64} # dense KKT buffer (allocated lazily in dense mode)
     rhs::Vector{Float64}
     sol::Vector{Float64}
-    vals::Vector{Float64}
-    V::Matrix{Float64}
 end
 
 function SlackedState(m::IPMModel, x::Vector{Float64}, s::Vector{Float64}, mu::Float64)
@@ -59,13 +57,27 @@ function SlackedState(m::IPMModel, x::Vector{Float64}, s::Vector{Float64}, mu::F
         0.0,
         mu,
         Inf,
-        zeros(N, N),
+        zeros(0, 0),
         zeros(N),
         zeros(N),
-        zeros(N),
-        zeros(N, N),
     )
     return st
+end
+
+# Lazy dense buffers: the sparse/Krylov paths never need the dense N×N KKT
+# or the dense (mE+mI)×n Jacobian (huge on the large OPF cases).
+function _ensure_slacked_jacobian!(st::SlackedState)
+    if size(st.J) != (st.mE + st.mI, st.n)
+        st.J = zeros(st.mE + st.mI, st.n)
+    end
+    return st.J
+end
+function _ensure_slacked_kkt!(st::SlackedState)
+    N = st.n + st.mE + st.mI
+    if size(st.K) != (N, N)
+        st.K = zeros(N, N)
+    end
+    return st.K
 end
 
 # Per-inequality masks: true = slacked (excluded from the barrier).
@@ -139,14 +151,17 @@ function slacked_barrier_value(
         if sel.box
             @inbounds for i in 1:m.n
                 m.fixed_bounds[i] && continue
+                floor = eps() * max(1.0, abs(x[i]))
                 if isfinite(m.xl[i])
                     d = x[i] - m.xl[i]
                     d <= 0 && return Inf
+                    d = max(d, floor)
                     φ += _scalar_barrier(d, mu, sel.box_type)
                 end
                 if isfinite(m.xu[i])
                     d = m.xu[i] - x[i]
                     d <= 0 && return Inf
+                    d = max(d, floor)
                     φ += _scalar_barrier(d, mu, sel.box_type)
                 end
             end
@@ -304,7 +319,10 @@ function _native_slacked_lagrangian_value(
     return L
 end
 
-function _slacked_lagrangian(m::IPMModel, lamE::AbstractVector, lamI::AbstractVector)
+function _slacked_lagrangian(
+    m::IPMModel, lamE::AbstractVector, lamI::AbstractVector;
+    mu::Float64=0.0, opts::Union{Nothing,IPMOptions}=nothing,
+)
     return function (x)
         L = _aug_objective(m, x)
         offsetE = 1
@@ -319,6 +337,21 @@ function _slacked_lagrangian(m::IPMModel, lamE::AbstractVector, lamI::AbstractVe
             d = getdim(c)
             L += dot(view(lamI, offsetI:(offsetI + d - 1)), _vec(c(x)))
             offsetI += d
+        end
+        # barrier terms of any inequalities that stay in the barrier
+        if mu > 0.0 && opts !== nothing && m.strict[]
+            sel = opts.barrier
+            for (k, c) in enumerate(m.nlineqs)
+                m.nlineq_barrier[k] || continue
+                for v in _vec(c(x))
+                    L += _scalar_barrier(-v, mu, sel.ineq_type)
+                end
+            end
+            if m.linAineq !== nothing && any(m.lin_ineq_barrier)
+                for v in (m.linAineq * x .- m.linbineq)[m.lin_ineq_barrier]
+                    L += _scalar_barrier(-v, mu, sel.ineq_type)
+                end
+            end
         end
         return L
     end
@@ -410,6 +443,7 @@ end
 # Assemble the dense Jacobian of the extended equality set:
 # rows [nl eq; lin eq; slacked nl ineq; slacked lin ineq].
 function assemble_slacked_jacobian!(st::SlackedState, m::IPMModel)
+    _ensure_slacked_jacobian!(st)
     if m.jump !== nothing
         # the evaluator's Jacobian in one pass for the JuMP rows (first in
         # the layout), the native rows through their value_jacobian
@@ -491,26 +525,56 @@ function assemble_slacked_jacobian!(st::SlackedState, m::IPMModel)
     return st.J
 end
 
-# Bound-barrier Hessian diagonal Σx (type-aware).
+# Strict feasibility for the still-barriered constraints of the slacked
+# path (bounds and any non-slacked inequalities). Once true, the strict log
+# barrier is used for the rest of the solve (as in the primal-barrier path).
+function _slacked_strict_feasible(m::IPMModel, x::AbstractVector, opts::IPMOptions)
+    if opts.barrier.box
+        @inbounds for i in 1:m.n
+            m.fixed_bounds[i] && continue
+            isfinite(m.xl[i]) && x[i] <= m.xl[i] && return false
+            isfinite(m.xu[i]) && x[i] >= m.xu[i] && return false
+        end
+    end
+    for (k, c) in enumerate(m.nlineqs)
+        m.nlineq_barrier[k] || continue
+        for v in _vec(c(x))
+            v >= 0.0 && return false
+        end
+    end
+    if m.linAineq !== nothing && any(m.lin_ineq_barrier)
+        v = m.linAineq * x .- m.linbineq
+        for (i, b) in enumerate(m.lin_ineq_barrier)
+            b && v[i] >= 0.0 && return false
+        end
+    end
+    return true
+end
+
+# Bound-barrier Hessian diagonal Σx (type-aware). The curvature matches
+# the strict barrier in the strict regime and the bounded C¹ extension
+# (quadratic curvature mu/eps²) in the infeasible/extension regime.
 function _slacked_sigma_x(st::SlackedState, m::IPMModel, opts::IPMOptions)
     σ = similar(st.x)
     t = opts.barrier.box_type
+    ε = 1e-6
+    strict = m.strict[] || _slacked_strict_feasible(m, st.x, opts)
     @inbounds for i in 1:st.n
         m.fixed_bounds[i] && (σ[i]=0.0; continue) # pinned by an equality row
-        σ[i] =
-            (
-                if opts.barrier.box && isfinite(m.xl[i])
-                    _scalar_barrier_second(x0=st.x[i], d=m.xl[i], mu=st.mu, type=t)
-                else
-                    0.0
-                end
-            ) + (
-                if opts.barrier.box && isfinite(m.xu[i])
-                    _scalar_barrier_second(x0=st.x[i], d=m.xu[i], mu=st.mu, type=t)
-                else
-                    0.0
-                end
-            )
+        σi = 0.0
+        if opts.barrier.box && isfinite(m.xl[i])
+            d = st.x[i] - m.xl[i]
+            σi += (strict && d > 0.0) ?
+                _scalar_barrier_second(x0=st.x[i], d=m.xl[i], mu=st.mu, type=t) :
+                st.mu / ε^2
+        end
+        if opts.barrier.box && isfinite(m.xu[i])
+            d = m.xu[i] - st.x[i]
+            σi += (strict && d > 0.0) ?
+                _scalar_barrier_second(x0=st.x[i], d=m.xu[i], mu=st.mu, type=t) :
+                st.mu / ε^2
+        end
+        σ[i] = σi
     end
     return σ
 end
@@ -528,22 +592,19 @@ function _scalar_barrier_second(; x0::Real, d::Real, mu::Real, type::Symbol)
     end
 end
 
-# Assemble the dense reduced KKT matrix and right-hand side.
-function assemble_slacked_kkt!(
-    st::SlackedState, m::IPMModel, opts::IPMOptions, δw::Float64, δc::Float64
+# Dense slacked Hessian in x (Lagrangian + set barriers + bound diagonal,
+# without the regularization δw).
+function _assemble_slacked_hessian_dense!(
+    H::AbstractMatrix, m::IPMModel, st::SlackedState, opts::IPMOptions
 )
-    n, mE, mI = st.n, st.mE, st.mI
-    N = n + mE + mI
-    fill!(st.K, 0.0)
-    # (1,1): Lagrangian Hessian (slacked constraints) + set barrier Hessians +
-    # bound barrier diagonal + δw I
-    H = if m.jump !== nothing
-        _jump_slacked_lagrangian_hessian!(zeros(n, n), m, st.x, st.lamE, st.lamI)
+    n = st.n
+    fill!(H, 0.0)
+    if m.jump !== nothing
+        _jump_slacked_lagrangian_hessian!(H, m, st.x, st.lamE, st.lamI; mu=st.mu, opts=opts)
     else
         try
-            value_hessian(_slacked_lagrangian(m, st.lamE, st.lamI), st.x)
+            copyto!(H, value_hessian(_slacked_lagrangian(m, st.lamE, st.lamI; mu=st.mu, opts=opts), st.x))
         catch
-            zeros(n, n)
         end
     end
     for (k, (c, set, mode)) in enumerate(m.setcons)
@@ -554,10 +615,25 @@ function assemble_slacked_kkt!(
         H .+= st.mu .* Hh
     end
     σx = _slacked_sigma_x(st, m, opts)
-    K11 = view(st.K, 1:n, 1:n)
-    copyto!(K11, H)
     @inbounds for i in 1:n
-        K11[i, i] += σx[i] + δw
+        H[i, i] += σx[i]
+    end
+    return H
+end
+
+# Assemble the dense reduced KKT matrix and right-hand side.
+function assemble_slacked_kkt!(
+    st::SlackedState, m::IPMModel, opts::IPMOptions, δw::Float64, δc::Float64
+)
+    n, mE, mI = st.n, st.mE, st.mI
+    N = n + mE + mI
+    assemble_slacked_jacobian!(st, m)
+    _ensure_slacked_kkt!(st)
+    fill!(st.K, 0.0)
+    K11 = view(st.K, 1:n, 1:n)
+    _assemble_slacked_hessian_dense!(K11, m, st, opts)
+    @inbounds for i in 1:n
+        K11[i, i] += δw
     end
     # (1,2)/(2,1) and (2,2)
     copyto!(view(st.K, 1:n, (n + 1):N), st.J')
@@ -683,15 +759,41 @@ end
 # evaluator models via _can_use_sparse_kkt.)
 function _jump_slacked_jacobian_sparse(m::IPMModel, x::AbstractVector)
     jm = m.jump
-    J = NonconvexCore.jump_jacobian(jm, x)
+    nji, nje = m.n_jump_ineq, m.n_jump_eq
     rowsbar = ineq_barrier_rows(m)
-    rows = [i for i in 1:jm.nineq if !rowsbar[i]]
     parts = SparseMatrixCSC{Float64,Int}[]
-    push!(parts, J[(jm.nineq + 1):end, :])
+    # equality block first: evaluator equations, native equalities, linear
+    # equalities (including fixed-variable pins)
+    if nje > 0
+        J = NonconvexCore.jump_jacobian(jm, x)
+        push!(parts, J[(jm.nineq + 1):(jm.nineq + jm.neq), :])
+    end
+    for c in m.nleqs[(nje > 0 ? 2 : 1):end]
+        _, Jc = value_jacobian(c, x)
+        push!(parts, sparse(Jc))
+    end
     if m.linAeq !== nothing
         push!(parts, m.linAeq)
     end
-    isempty(rows) || push!(parts, J[rows, :])
+    # slacked inequalities: evaluator slacked rows, native slacked rows,
+    # linear slacked rows
+    jump_rows = if nji > 0
+        [i for i in 1:jm.nineq if !rowsbar[i]]
+    else
+        Int[]
+    end
+    if !isempty(jump_rows)
+        J = NonconvexCore.jump_jacobian(jm, x)
+        push!(parts, J[jump_rows, :])
+    end
+    for (k, c) in enumerate(m.nlineqs)
+        (nji > 0 ? k > 1 : true) && !m.nlineq_barrier[k] || continue
+        _, Jc = value_jacobian(c, x)
+        push!(parts, sparse(Jc))
+    end
+    if m.linAineq !== nothing && any(.!m.lin_ineq_barrier)
+        push!(parts, m.linAineq[.!m.lin_ineq_barrier, :])
+    end
     isempty(parts) && return spzeros(0, m.n)
     Jsl = reduce(vcat, parts)
     if !isempty(m.con_scale)
@@ -706,7 +808,8 @@ function _fill_slacked_kkt_sparse!(
     st::SlackedState,
     opts::IPMOptions,
     δw::Float64,
-    δc::Float64,
+    δc::Float64;
+    Jsl=nothing,
 )
     jm = m.jump
     n, mE, mI = st.n, st.mE, st.mI
@@ -725,7 +828,7 @@ function _fill_slacked_kkt_sparse!(
     @inbounds for i in 1:n
         v[pos[(i, i)]] += σx[i] + δw
     end
-    Jsl = _jump_slacked_jacobian_sparse(m, st.x)
+    Jsl === nothing && (Jsl = _jump_slacked_jacobian_sparse(m, st.x))
     @inbounds for c in 1:size(Jsl, 2)
         for k in nzrange(Jsl, c)
             r = Jsl.rowval[k]
@@ -743,10 +846,191 @@ function _fill_slacked_kkt_sparse!(
     return sparse(cache.I, cache.J, cache.vals, cache.N, cache.N)
 end
 
+
+# Sparse direct LU solver for the slacked KKT system (UMFPACK with
+# partial pivoting): avoids both the normal-equation squaring of the Schur
+# complement and the unpivoted LDL inertia trials for very ill-conditioned
+# active-set endgames. Regularization is only escalated when the pivoted
+# solve fails or its residual check rejects the step.
+function _slacked_kkt_matrix_lu(
+    Hsp::SparseMatrixCSC, Jsp::SparseMatrixCSC, st::SlackedState,
+    δw::Float64, δc_eq::Float64, δc_sl::Float64,
+)
+    n, mE, mI = st.n, st.mE, st.mI
+    N = n + mE + mI
+    If, Jf, Vf = findnz(Hsp)
+    I = collect(If); J = collect(Jf); V = collect(Vf)
+    @inbounds for i in 1:n
+        δw != 0.0 && (push!(I, i); push!(J, i); push!(V, δw))
+    end
+    @inbounds for col in 1:size(Jsp, 2)
+        for p in nzrange(Jsp, col)
+            r = Jsp.rowval[p]
+            val = Jsp.nzval[p]
+            push!(I, n + r); push!(J, col); push!(V, val)
+            push!(I, col); push!(J, n + r); push!(V, val)
+        end
+    end
+    @inbounds for r in 1:mE
+        push!(I, n + r); push!(J, n + r); push!(V, -δc_eq)
+    end
+    @inbounds for i in 1:mI
+        D = δc_sl + st.s[i]^2 / st.mu
+        push!(I, n + mE + i); push!(J, n + mE + i); push!(V, -D)
+    end
+    return sparse(I, J, V, N, N)
+end
+
+function solve_slacked_kkt_lu_sparse!(
+    st::SlackedState, m::IPMModel, opts::IPMOptions;
+    δc_eq0::Float64=1e-12, δc_sl0::Float64=0.0, δw0::Float64=1e-10,
+)
+    n, mE, mI = st.n, st.mE, st.mI
+    N = n + mE + mI
+    Jsp = _slacked_jacobian_sparse_any(m, st.x)
+    size(Jsp) == (mE + mI, n) || (Jsp = sparse(Matrix(Jsp)))
+    Hsp = _slacked_hessian_sparse_generic(m, st, opts)
+    δc_eq = δc_eq0
+    δc_sl = δc_sl0
+    δw = δw0
+    for trial in 1:20
+        K = _slacked_kkt_matrix_lu(Hsp, Jsp, st, δw, δc_eq, δc_sl)
+        lu_res = try
+            F = lu(K; check=false)
+            (F, F \ st.rhs)
+        catch
+            nothing
+        end
+        if lu_res !== nothing
+            F, sol = lu_res
+            if all(isfinite, sol)
+                res = st.rhs .- K * sol
+                den = max(norm(st.rhs), 1.0)
+                rel = norm(res) / den
+                if rel > 1e-12 && rel < 1e-2
+                    sol .+= F \ res
+                    res .= st.rhs .- K * sol
+                    rel = norm(res) / den
+                end
+                opts.verbose && println(
+                    "  lu KKT trial ", trial, " relres=", rel,
+                    " dw=", δw, " dc=", δc_eq, ",", δc_sl,
+                )
+                if isfinite(rel) && rel <= 1e-8
+                    st.sol .= sol
+                    return true
+                end
+            else
+                opts.verbose && println(
+                    "  lu KKT trial ", trial, " nonfinite",
+                    " dw=", δw, " dc=", δc_eq, ",", δc_sl,
+                )
+            end
+        else
+            opts.verbose && println(
+                "  lu KKT trial ", trial, " failed",
+                " dw=", δw, " dc=", δc_eq, ",", δc_sl,
+            )
+        end
+        δw *= 10.0
+        δc_eq *= 10.0
+        δc_sl = max(δc_sl * 10.0, 1e-12)
+    end
+    return false
+end
+
+function solve_slacked_kkt_schur_sparse!(
+    st::SlackedState, m::IPMModel, opts::IPMOptions;
+    δc_eq0::Float64=1e-12, δc_sl0::Float64=0.0,
+)
+    n, mE, mI = st.n, st.mE, st.mI
+    mcon = mE + mI
+    N = n + mcon
+    Jsp = _slacked_jacobian_sparse_any(m, st.x)
+    size(Jsp) == (mcon, n) || (Jsp = sparse(Matrix(Jsp)))
+    Hsp = _slacked_hessian_sparse_generic(m, st, opts)
+    rhs_x = view(st.rhs, 1:n)
+    rhs_lam = view(st.rhs, (n + 1):N)
+    δc_eq = δc_eq0
+    δc_sl = δc_sl0
+    δw = 0.0
+    for trial in 1:24
+        D = Vector{Float64}(undef, mcon)
+        @inbounds for r in 1:mE
+            D[r] = max(δc_eq, 1e-30)
+        end
+        @inbounds for i in 1:mI
+            D[mE + i] = max(δc_sl + st.s[i]^2 / st.mu, 1e-30)
+        end
+        invD = 1.0 ./ D
+        W = sparse(Diagonal(sqrt.(invD)) * Jsp)
+        Wt = sparse(W')
+        S = Hsp + Wt * W
+        if δw > 0.0
+            S = S + sparse(1:n, 1:n, fill(δw, n), n, n)
+        end
+        diagS = diag(S)
+        sd = sqrt.(max.(abs.(diagS), 1e-20))
+        Sscaled = sparse(Diagonal(1.0 ./ sd) * S * Diagonal(1.0 ./ sd))
+        F = try
+            cholesky(Symmetric(Sscaled); check=false)
+        catch
+            nothing
+        end
+        if F !== nothing && issuccess(F)
+            rhs_dx = rhs_x + Jsp' * (invD .* rhs_lam)
+            y = F \ (rhs_dx ./ sd)
+            dx = y ./ sd
+            for _ in 1:2
+                r = rhs_dx .- S * dx
+                norm(r) <= 1e-13 * max(norm(rhs_dx), 1.0) && break
+                yc = F \ (r ./ sd)
+                dx .+= yc ./ sd
+            end
+            dlam = invD .* (Jsp * dx .- rhs_lam)
+            # verify the full (regularized) KKT residual; escalate if the
+            # factor is too ill-conditioned to give an accurate step
+            resx = Hsp * dx .+ Jsp' * dlam .- rhs_x
+            if δw > 0.0
+                resx .+= δw .* dx
+            end
+            resl = Jsp * dx .- D .* dlam .- rhs_lam
+            num = sqrt(norm(resx)^2 + norm(resl)^2)
+            den = max(sqrt(norm(rhs_x)^2 + norm(rhs_lam)^2), 1.0)
+            opts.verbose && println(
+                "  schur KKT trial ", trial, " relres=", num / den,
+                " rex=", norm(resx) / max(norm(rhs_x), 1.0),
+                " rlam=", norm(resl) / max(norm(rhs_lam), 1.0),
+                " dw=", δw, " dc_eq=", δc_eq, " dc_sl=", δc_sl,
+            )
+            if isfinite(num) && num <= 1e-6 * den
+                st.sol[1:n] .= dx
+                st.sol[(n + 1):N] .= dlam
+                return true
+            end
+        else
+            opts.verbose && println(
+                "  schur KKT trial ", trial, " chol failed",
+                " dw=", δw, " dc_eq=", δc_eq, " dc_sl=", δc_sl,
+            )
+        end
+        # alternate modest primal regularization and dual regularization;
+        # increase the primal shift modulo, and only grow dual shifts slowly
+        if trial % 2 == 1
+            δw = max(δw * 10.0, 1e-10)
+        else
+            δw = max(δw * 10.0, 1e-8)
+            δc_eq *= 10.0
+            δc_sl = max(δc_sl * 10.0, 1e-12)
+        end
+    end
+    return false
+end
+
 function solve_slacked_kkt_sparse!(
     st::SlackedState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8
 )
-    n = st.n
+    n, mE, mI = st.n, st.mE, st.mI
     δc = δc0
     δw = 1e-10
     cache = if m.slacked_kkt_cache === nothing
@@ -756,12 +1040,10 @@ function solve_slacked_kkt_sparse!(
     else
         m.slacked_kkt_cache::SparseKKTCache
     end
-    for trial in 1:14
-        K = _fill_slacked_kkt_sparse!(cache, m, st, opts, δw, δc)
-        # diagonal-congruent scaling (inertia-invariant), as in the dense
-        # path: the unscaled pivots span ~1e-8 (δc) to ~1e10 (the barrier
-        # curvature), which would trigger the factorization's pivot
-        # regularization and mangle the equality-multiplier directions
+    Jsl = _jump_slacked_jacobian_sparse(m, st.x)
+    for trial in 1:20
+        K = _fill_slacked_kkt_sparse!(cache, m, st, opts, δw, δc; Jsl=Jsl)
+        # diagonal-congruent scaling (inertia-invariant)
         s = Vector(sqrt.(max.(abs.(diag(K)), 1e-20)))
         Ks = _scaled_kkt_csc(cache, s)
         F = cache.F
@@ -776,6 +1058,9 @@ function solve_slacked_kkt_sparse!(
             dmax = maximum(abs, D)
             npos = count(>(1e-12 * dmax), D)
             nneg = count(<(-1e-12 * dmax), D)
+            opts.verbose && trial > 1 &&
+                println("  sparse KKT trial ", trial, ": dmin/dmax=", minimum(abs, D) / dmax,
+                    " npos=", npos, "/", n, " dmax=", dmax)
             if npos == n && npos + nneg == size(K, 1)
                 # the pivot-range check (as in the dense path): the right
                 # inertia alone is not enough — a nearly singular K slips
@@ -803,13 +1088,199 @@ function solve_slacked_kkt_sparse!(
                     relres = norm(Ks * sols - rhs_s) / max(norm(rhs_s), 1.0)
                     if isfinite(relres) && relres <= 1e-8
                         st.sol .= sols ./ s
+                        opts.verbose && trial > 1 &&
+                            println("  sparse KKT solved at trial ", trial, " relres=", relres)
                         return true
                     end
                 end
             end
         end
         δc *= 10.0
-        δw = max(δw * 100.0, 1e-4)
+        # keep the established second-trial regularization, then escalate in
+        # finer increments to avoid overshooting into a heavily damped Hessian
+        δw *= (trial == 1 ? 100.0 : 10.0)
+    end
+    return false
+end
+
+# Generic sparse slacked KKT path (mixed/native models, linear inequality
+# rows, non-set constraints): assemble the dense Hessian/Jacobian blocks once
+# and convert to scaled sparse KKT matrices per regularization trial.
+# Sparse slacked Jacobian for the generic sparse path: uses the evaluator
+# sparse Jacobian for JuMP rows and sparse AD for native rows (falling back
+# to sparse(dense Jacobian) when sparse AD is unavailable).
+function _slacked_jacobian_sparse_any(m::IPMModel, x::AbstractVector)
+    if m.jump !== nothing
+        return _jump_slacked_jacobian_sparse(m, x)
+    end
+    parts = SparseMatrixCSC{Float64,Int}[]
+    for c in m.nleqs
+        Jc = try
+            NonconvexCore.sparse_jacobian(c, x)
+        catch
+            _, Jd = value_jacobian(c, x)
+            sparse(Jd)
+        end
+        push!(parts, Jc)
+    end
+    m.linAeq !== nothing && push!(parts, m.linAeq)
+    for (k, c) in enumerate(m.nlineqs)
+        m.nlineq_barrier[k] && continue
+        Jc = try
+            NonconvexCore.sparse_jacobian(c, x)
+        catch
+            _, Jd = value_jacobian(c, x)
+            sparse(Jd)
+        end
+        push!(parts, Jc)
+    end
+    if m.linAineq !== nothing && any(.!m.lin_ineq_barrier)
+        push!(parts, m.linAineq[.!m.lin_ineq_barrier, :])
+    end
+    isempty(parts) && return spzeros(0, m.n)
+    Jsl = reduce(vcat, parts)
+    if !isempty(m.con_scale)
+        Jsl = Diagonal(m.con_scale) * Jsl
+    end
+    return Jsl
+end
+
+function _slacked_hessian_sparse_generic(
+    m::IPMModel, st::SlackedState, opts::IPMOptions
+)
+    n = st.n
+    Hsp = nothing
+    if m.jump !== nothing
+        jm = m.jump
+        w = zeros(jm.nineq + jm.neq)
+        r1_w = zeros(jm.nineq + jm.neq)
+        _jump_slacked_barrier_weights!(
+            w, r1_w, m, st.x, st.lamE, st.lamI, st.mu, opts
+        )
+        hvals = zeros(length(jm.hess_rows))
+        NonconvexCore.jump_hessian_lagrangian!(
+            jm, hvals, st.x, m.jump_obj ? m.obj_scale : 0.0, w
+        )
+        I = Int[]
+        J = Int[]
+        V = Float64[]
+        @inbounds for k in eachindex(jm.hess_rows)
+            a, b = jm.hess_rows[k], jm.hess_cols[k]
+            val = hvals[k]
+            push!(I, a); push!(J, b); push!(V, val)
+            a != b && (push!(I, b); push!(J, a); push!(V, val))
+        end
+        if any(>(0.0), r1_w)
+            Jsp = NonconvexCore.jump_jacobian(jm, st.x)
+            Jt = SparseMatrixCSC(Jsp')
+            @inbounds for i in 1:jm.nineq
+                r1_w[i] == 0.0 && continue
+                rng = nzrange(Jt, i)
+                for ia in rng
+                    a = Jt.rowval[ia]; va = Jt.nzval[ia]
+                    for ib in rng
+                        b = Jt.rowval[ib]
+                        push!(I, a); push!(J, b); push!(V, r1_w[i] * va * Jt.nzval[ib])
+                    end
+                end
+            end
+        end
+        Hsp = sparse(I, J, V, n, n)
+        if _has_native_slacked_lagrangian(m)
+            try
+                ncl = z -> _native_slacked_lagrangian_value(m, z, st.lamE, st.lamI)
+                Hsp = Hsp + sparse(NonconvexCore.sparse_hessian(ncl, st.x))
+            catch
+                Hd = zeros(n, n)
+                ncl = z -> _native_slacked_lagrangian_value(m, z, st.lamE, st.lamI)
+                try
+                    Hd .+= value_hessian(ncl, st.x)
+                catch
+                end
+                Hsp = Hsp + sparse(Hd)
+            end
+        end
+    else
+        try
+            Hsp = sparse(NonconvexCore.sparse_hessian(
+                _slacked_lagrangian(m, st.lamE, st.lamI; mu=st.mu, opts=opts), st.x
+            ))
+        catch
+            Hd = _assemble_slacked_hessian_dense!(zeros(n, n), m, st, opts)
+            # remove σx from the dense helper; it is added below
+            σx = _slacked_sigma_x(st, m, opts)
+            @inbounds for i in 1:n
+                Hd[i, i] -= σx[i]
+            end
+            Hsp = sparse(Hd)
+        end
+    end
+    σx = _slacked_sigma_x(st, m, opts)
+    I = collect(1:n)
+    Hsp = Hsp + sparse(I, I, σx, n, n)
+    return Hsp
+end
+
+function solve_slacked_kkt_sparse_generic!(
+    st::SlackedState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8
+)
+    n, mE, mI = st.n, st.mE, st.mI
+    N = n + mE + mI
+    Jsp = _slacked_jacobian_sparse_any(m, st.x)
+    size(Jsp) == (mE + mI, n) || (Jsp = sparse(Matrix(Jsp)))
+    Hsp = _slacked_hessian_sparse_generic(m, st, opts)
+    δc = δc0
+    δw = 1e-10
+    for trial in 1:20
+        diagK = Vector{Float64}(undef, N)
+        @inbounds for i in 1:n
+            diagK[i] = Hsp[i, i] + δw
+        end
+        @inbounds for i in 1:mE
+            diagK[n + i] = -δc
+        end
+        @inbounds for i in 1:mI
+            diagK[n + mE + i] = -δc - st.s[i]^2 / st.mu
+        end
+        svec = sqrt.(max.(abs.(diagK), 1e-20))
+        Kfull, Kupper = _scaled_sparse_kkt_matrices(
+            Hsp, Jsp, svec, δw, δc, n, mE, mI;
+            slacked=true, sval=st.s, mu=st.mu,
+        )
+        okf = try
+            F = LDLFactorizations.ldl(Symmetric(Kupper))
+            D = F.d
+            dmax = maximum(abs, D)
+            npos = count(>(1e-12 * dmax), D)
+            nneg = count(<(-1e-12 * dmax), D)
+            if npos == n && npos + nneg == N &&
+                minimum(abs, D) > _SPARSE_PIVOT_RATIO * dmax
+                rhs_s = st.rhs ./ svec
+                sols = zeros(length(rhs_s))
+                _ldl_truncated_solve!(sols, F, rhs_s, 1e-14)
+                for _ in 1:2
+                    r = rhs_s .- Kfull * sols
+                    norm(r) <= 1e-12 * max(norm(rhs_s), 1.0) && break
+                    corr = zeros(length(rhs_s))
+                    _ldl_truncated_solve!(corr, F, r, 1e-14)
+                    sols .+= corr
+                end
+                relres = norm(Kfull * sols - rhs_s) / max(norm(rhs_s), 1.0)
+                if isfinite(relres) && relres <= 1e-8
+                    st.sol .= sols ./ svec
+                    true
+                else
+                    false
+                end
+            else
+                false
+            end
+        catch
+            false
+        end
+        okf && return true
+        δc *= 10.0
+        δw *= (trial == 1 ? 100.0 : 10.0)
     end
     return false
 end
@@ -907,21 +1378,31 @@ function _slacked_bound_step(
     αmax = 1.0
     @inbounds for i in 1:m.n
         m.fixed_bounds[i] && continue
+        # leave a representable margin to the bound: landing within a few
+        # ulps of a bound rounds the trial iterate onto it and makes the
+        # strict barrier infinite (forcing 2^-20 backtracking in the endgame)
+        floor = eps() * max(1.0, abs(x[i]))
         if dx[i] < -1e-16 && isfinite(m.xl[i])
-            αmax = min(αmax, (m.xl[i] - x[i]) / dx[i])
+            allowance = max(x[i] - m.xl[i] - floor, 0.0)
+            αmax = min(αmax, allowance / -dx[i])
         elseif dx[i] > 1e-16 && isfinite(m.xu[i])
-            αmax = min(αmax, (m.xu[i] - x[i]) / dx[i])
+            allowance = max(m.xu[i] - x[i] - floor, 0.0)
+            αmax = min(αmax, allowance / dx[i])
         end
     end
     @inbounds for i in eachindex(s)
         ds[i] < -1e-16 && (αmax = min(αmax, -s[i] / ds[i]))
     end
-    # NOTE: the WB adaptive factor τ = max(τ_min, 1 - μ) goes here once the
-    # filter line search (WB gap 5) provides the feasibility pressure — with
-    # the current exact-penalty Armijo, the near-full endgame steps wander
-    # out of the feasible region after the μ-stagnation escape. The bound
-    # relaxation below already handles the on-bound rounding it introduces.
-    α = opts.tau * αmax
+    # IPOPT/Uno adaptive fraction-to-boundary on the filter path: τ =
+    # max(τ_min, 1 - μ) removes the fixed-τ geometric crawl in the endgame;
+    # the merit path keeps the fixed τ (its Armijo test lacks feasibility
+    # pressure). The outward bound relaxation handles on-bound rounding.
+    τ = if opts.adaptive_tau && opts.line_search === :filter
+        max(opts.tau_min, 1.0 - min(mu, 1.0))
+    else
+        opts.tau
+    end
+    α = τ * αmax
     return α < 0.0 ? 0.0 : min(α, 1.0)
 end
 
@@ -932,13 +1413,16 @@ end
 # the barrier Hessian μ/(x - xb)² never sees a zero denominator. The bound
 # is moved (not the iterate), so the primal evaluations are unchanged.
 function _relax_bounds_around!(m::IPMModel, x::AbstractVector, mu::Float64)
-    min_slack = eps() * min(1.0, mu)
     @inbounds for i in 1:m.n
         m.fixed_bounds[i] && continue
-        if isfinite(m.xl[i]) && x[i] - m.xl[i] < min_slack
+        min_slack = max(
+            eps() * min(1.0, mu),
+            4.0 * eps() * max(1.0, abs(x[i])),
+        )
+        if isfinite(m.xl[i]) && x[i] > m.xl[i] && x[i] - m.xl[i] < min_slack
             m.xl[i] = min(x[i] - min_slack, prevfloat(x[i]))
         end
-        if isfinite(m.xu[i]) && m.xu[i] - x[i] < min_slack
+        if isfinite(m.xu[i]) && x[i] < m.xu[i] && m.xu[i] - x[i] < min_slack
             m.xu[i] = max(x[i] + min_slack, nextfloat(x[i]))
         end
     end
@@ -995,8 +1479,13 @@ function _slacked_soc!(
         # the SOC RHS directly. NOTE: the dense solve functions must NOT be
         # used here — they re-assemble the RHS from the state and would
         # discard the SOC right-hand side.
-        ok = if _can_use_sparse_kkt(m, opts; slacked=true) && n + mE + mI > 600
-            solve_slacked_kkt_sparse!(st, m, opts) ||
+        ok = if n + mE + mI > 600 &&
+            (_can_use_generic_sparse_kkt(m, opts; slacked=true) ||
+             _can_use_sparse_kkt(m, opts; slacked=true))
+            solve_slacked_kkt_lu_sparse!(st, m, opts) ||
+                solve_slacked_kkt_schur_sparse!(st, m, opts) ||
+                solve_slacked_kkt_sparse_generic!(st, m, opts) ||
+                solve_slacked_kkt_sparse!(st, m, opts) ||
                 solve_slacked_kkt_dense!(st, m, opts; keep_rhs=true)
         else
             _scaled_eigen_kkt_solve!(st, n)
@@ -1147,9 +1636,10 @@ end
 function _slacked_stationarity!(rstat::AbstractVector, m::IPMModel, st::SlackedState)
     copyto!(rstat, st.gf)
     if m.jump !== nothing
-        # _jump_slacked_jacobian returns [slacked inequalities; equalities]
-        Jsl = _jump_slacked_jacobian(m, st.x)
-        mul!(rstat, Jsl', [st.lamI; st.lamE], 1.0, 1.0)
+        # sparse layout is [equalities; slacked inequalities] matching
+        # [lamE; lamI]; avoids materializing the dense Jacobian
+        Jsl = _jump_slacked_jacobian_sparse(m, st.x)
+        mul!(rstat, Jsl', [st.lamE; st.lamI], 1.0, 1.0)
     else
         _jteq_λ!(rstat, m, st.x, st.lamE)
         for (k, c) in enumerate(m.nlineqs)
@@ -1202,15 +1692,40 @@ function _slacked_eval_residuals!(m::IPMModel, st::SlackedState, opts::IPMOption
     m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
     slacked_barrier_gradient!(st.gf, m, st.x, st.s, st.mu, opts)
     eval_slacked_cons!(st.cE, st.cI, m, st.x)
-    cI_all = zeros(NonconvexInteriorPoint.mI(m))
-    cE_all = zeros(st.mE)
-    eval_nonlinear_cons!(cE_all, cI_all, m, st.x)
-    eval_linear_cons!(cE_all, cI_all, m, st.x)
-    primal_inf = max(
-        isempty(cE_all) ? 0.0 : maximum(abs, cE_all),
-        isempty(cI_all) ? 0.0 : maximum(v -> max(v, 0.0), cI_all),
-        _set_violation(m, st.x),
-    )
+    primal_inf = if st.mI == NonconvexInteriorPoint.mI(m)
+        # all inequalities are slacked: cE/cI already contain every constraint
+        # value, just undo the constraint scaling for the raw violation measure
+        sc = m.con_scale
+        pE = if isempty(st.cE)
+            0.0
+        elseif isempty(sc)
+            maximum(abs, st.cE)
+        else
+            maximum(i -> abs(st.cE[i] / sc[i]), eachindex(st.cE); init = 0.0)
+        end
+        pI = if isempty(st.cI)
+            0.0
+        elseif isempty(sc)
+            maximum(v -> max(v, 0.0), st.cI)
+        else
+            nE = st.mE
+            maximum(
+                i -> max(st.cI[i] / sc[nE + i], 0.0), eachindex(st.cI);
+                init = 0.0,
+            )
+        end
+        max(pE, pI, _set_violation(m, st.x))
+    else
+        cI_all = zeros(NonconvexInteriorPoint.mI(m))
+        cE_all = zeros(st.mE)
+        eval_nonlinear_cons!(cE_all, cI_all, m, st.x)
+        eval_linear_cons!(cE_all, cI_all, m, st.x)
+        max(
+            isempty(cE_all) ? 0.0 : maximum(abs, cE_all),
+            isempty(cI_all) ? 0.0 : maximum(v -> max(v, 0.0), cI_all),
+            _set_violation(m, st.x),
+        )
+    end
     rstat = zeros(length(st.gf))
     _slacked_stationarity!(rstat, m, st)
     dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
@@ -1293,12 +1808,11 @@ function _slacked_filter_add!(
     φ::Float64,
     β::Float64,
     γ::Float64,
+    capacity::Int=0,
 )
     # an existing entry dominates the new pair if the new pair is not
     # acceptable with respect to it
-    for (θj, φj) in filter
-        (θ < β * θj || φ < φj - γ * θj) || return filter
-    end
+    _slacked_filter_acceptable(filter, θ, φ, β, γ) || return Inf
     # drop entries whose forbidden region is contained in the new one
     filter2 = Tuple{Float64,Float64}[]
     for (θj, φj) in filter
@@ -1308,12 +1822,22 @@ function _slacked_filter_add!(
         push!(filter2, (θj, φj))
     end
     push!(filter2, (θ, φ))
+    sort!(filter2; by = first)
+    dropped = Inf
+    if capacity > 0 && length(filter2) > capacity
+        # fixed capacity: drop the largest-infeasibility entry and lower the
+        # infeasibility upper bound to it (returned for the caller)
+        dropped = filter2[end][1]
+        pop!(filter2)
+    end
     resize!(filter, length(filter2))
     copyto!(filter, filter2)
-    return filter
+    return dropped
 end
 
 function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
+    _reset_bounds!(m)
+    m.strict[] = false
     n = m.n
     mE = NonconvexInteriorPoint.mE(m)
     mI = n_slacked_rows(m)
@@ -1343,7 +1867,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     # still benefit from a pre-barrier feasibility push)
     if !_strictly_feasible_zone(m, x)
         opts.verbose && println("feasibility stage: restoring feasibility")
-        _feasibility_stage!(m, x, opts; slacked=true)
+        _feasibility_stage!(m, x, opts; slacked=true, deadline=t0 + opts.max_time)
     end
     if opts.line_search === :filter && opts.function_scaling
         _setup_slacked_scaling!(m, x)
@@ -1382,11 +1906,30 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     theta_min = opts.filter_small_infeasibility_factor * max(1.0, initial_theta)
     filter_mu = st.mu
     restorations = 0
+    filter_resets = 0
+    successive_filter_rejections = 0
+    ub_raises = 0
+    ub_limited_streak = 0
+    shortened_iterations = 0
+    watchdog_active = false
+    watchdog_trials = 0
+    watchdog_x = similar(x)
+    watchdog_s = similar(s)
+    watchdog_theta = 0.0
+    watchdog_phi = 0.0
 
     for iter in 1:opts.max_iter
+        if time() - t0 > opts.max_time
+            return _slacked_final_result(
+                m, st, :time_limit, iter, opts; reason=:time_limit
+            )
+        end
+        if !m.strict[] && _slacked_strict_feasible(m, st.x, opts)
+            m.strict[] = true
+        end
+        _relax_bounds_around!(m, st.x, st.mu)
         # --- evaluate ---
         primal_inf, dual_inf, scale = _slacked_eval_residuals!(m, st, opts)
-        mode === :direct && assemble_slacked_jacobian!(st, m)
         if opts.line_search === :filter && st.mu != filter_mu
             # a new barrier subproblem invalidates the old (theta, phi) filter
             empty!(slacked_filter)
@@ -1397,6 +1940,12 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                 opts.filter_upper_bound, opts.filter_upper_bound_factor * θr
             )
             theta_min = opts.filter_small_infeasibility_factor * max(1.0, θr)
+            ub_raises = 0
+            ub_limited_streak = 0
+            successive_filter_rejections = 0
+            watchdog_active = false
+            watchdog_trials = 0
+            shortened_iterations = 0
         end
 
         # --- convergence ---
@@ -1412,19 +1961,31 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
             m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
             dual_proj = _projected_dual(m, st.x, gf_true)
             proj_scale = max(1.0, maximum(abs, gf_true; init = 0.0))
-            if dual_proj <= max(100 * opts.tol * proj_scale, 1e-4)
-                return _slacked_final_result(m, st, :converged, iter, opts)
+            if dual_proj <= max(
+                opts.projected_dual_factor * opts.tol * proj_scale,
+                opts.projected_dual_tolerance,
+            )
+                return _slacked_final_result(
+                    m, st, :converged, iter, opts; reason=:acceptable
+                )
             end
         end
 
         # --- KKT solve ---
         _fill_slacked_rhs!(st, m)
         ok = if mode === :direct
-            if _can_use_sparse_kkt(m, opts; slacked=true) && n + mE + mI > 600
-                solve_slacked_kkt_sparse!(st, m, opts) ||
-                    solve_slacked_kkt_dense!(st, m, opts)
+            if n + mE + mI > 600 && _can_use_generic_sparse_kkt(m, opts; slacked=true)
+                solve_slacked_kkt_lu_sparse!(st, m, opts) ||
+                    solve_slacked_kkt_schur_sparse!(st, m, opts) ||
+                    solve_slacked_kkt_sparse_generic!(st, m, opts) ||
+                    solve_slacked_kkt_dense!(st, m, opts; keep_rhs=true)
+            elseif n + mE + mI > 600 && _can_use_sparse_kkt(m, opts; slacked=true)
+                solve_slacked_kkt_lu_sparse!(st, m, opts) ||
+                    solve_slacked_kkt_schur_sparse!(st, m, opts) ||
+                    solve_slacked_kkt_sparse!(st, m, opts) ||
+                    solve_slacked_kkt_dense!(st, m, opts; keep_rhs=true)
             else
-                solve_slacked_kkt_dense!(st, m, opts)
+                solve_slacked_kkt_dense!(st, m, opts; keep_rhs=true)
             end
         else
             true
@@ -1433,10 +1994,13 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
             op = SlackedKKTOp(m, st, opts, 1e-10, 1e-8)
             prec = if n + mE + mI <= 1500
                 H = if m.jump !== nothing
-                    _jump_slacked_lagrangian_hessian!(zeros(n, n), m, st.x, st.lamE, st.lamI)
+                    _jump_slacked_lagrangian_hessian!(
+                        zeros(n, n), m, st.x, st.lamE, st.lamI;
+                        mu=st.mu, opts=opts,
+                    )
                 else
                     try
-                        value_hessian(_slacked_lagrangian(m, st.lamE, st.lamI), st.x)
+                        value_hessian(_slacked_lagrangian(m, st.lamE, st.lamI; mu=st.mu, opts=opts), st.x)
                     catch
                         zeros(n, n)
                     end
@@ -1512,138 +2076,307 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # --- backtracking: WB filter (IPOPT preset) or exact-penalty merit ---
         α = _slacked_bound_step(st.x, st.s, dx, ds, m, opts, st.mu)
         α0 = α
-        φ0 = slacked_merit(m, st, st.x, st.s, opts; ν=ν)
         h0 = max(
             isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
             isempty(st.cI) ? 0.0 : maximum(abs, st.cI .+ st.s; init=0.0),
         )
         θ_cur = sum(abs, st.cE) + sum(abs, st.cI .+ st.s)
-        φbar_cur = opts.line_search === :filter ?
-            slacked_barrier_value(m, st.x, st.s, st.mu, opts) : Inf
+        is_filter = opts.line_search === :filter
+        φ0 = is_filter ? Inf : slacked_merit(m, st, st.x, st.s, opts; ν=ν)
+        φbar_cur = is_filter ? slacked_barrier_value(m, st.x, st.s, st.mu, opts) : Inf
+        dφ = if is_filter
+            0.0
+        else
+            dφbar - ν * (sum(abs, st.cE) + sum(abs, st.cI .+ st.s))
+        end
         accepted = false
         htype = false
-        while α > 1e-14
-            xt .= st.x .+ α .* dx
-            stt .= st.s .+ α .* ds
-            if opts.line_search === :filter
-                φbt = slacked_barrier_value(m, xt, stt, st.mu, opts)
-                if isfinite(φbt)
-                    θt = _slacked_filter_theta!(cE_trial, cI_trial, m, xt, stt)
-                    pred = -α * dφbar
-                    β = opts.filter_beta
-                    γ = opts.slacked_filter_gamma
-                    switching = pred > 0.0 &&
-                        α * ((-dφbar)^opts.switching_merit_exponent) >
-                        opts.switching_delta * max(θ_cur, 0.0)^opts.switching_infeasibility_exponent
-                    if θt < β * theta_upper
-                        if switching && θ_cur <= theta_min
-                            actual = φbar_cur - φbt
-                            if actual >= opts.filter_armijo_fraction * max(0.0, pred)
-                                accepted = true
-                                break
-                            end
-                        else
-                            if θ_cur > 0.0 &&
-                                (θt < β * θ_cur ||
-                                 φbt < φbar_cur - γ * θ_cur) &&
-                                _slacked_filter_acceptable(
-                                    slacked_filter, θt, φbt, β, γ
-                                )
-                                htype = true
-                                accepted = true
-                                break
-                            end
-                        end
-                    end
+        filter_rejection = false
+        ub_rejections = 0
+        other_rejections = 0
+        watchdog_full = false
+        # watchdog (IPOPT): after a streak of shortened steps try full steps
+        # without the globalization test for a few iterations; if the trial
+        # is acceptable wrt the watchdog reference stop the watchdog, and if
+        # the budget is exhausted revert to the watchdog iterate.
+        if is_filter && opts.watchdog_shortened_iterations_trigger > 0
+            if !watchdog_active &&
+                shortened_iterations >= opts.watchdog_shortened_iterations_trigger
+                watchdog_active = true
+                watchdog_trials = 0
+                watchdog_x .= st.x
+                watchdog_s .= st.s
+                watchdog_theta = θ_cur
+                watchdog_phi = φbar_cur
+                shortened_iterations = 0
+            end
+        end
+        tiny_dir = maximum(
+            i -> abs(dx[i]) / (1.0 + abs(st.x[i])), 1:n; init = 0.0
+        ) <= opts.tiny_step_factor * eps()
+        if watchdog_active
+            xt .= st.x .+ α0 .* dx
+            stt .= st.s .+ α0 .* ds
+            φt = slacked_barrier_value(m, xt, stt, st.mu, opts)
+            if isfinite(φt) && all(>(0.0), stt)
+                θt = _slacked_filter_theta!(cE_trial, cI_trial, m, xt, stt)
+                β = opts.filter_beta
+                γ = opts.slacked_filter_gamma
+                ref_ok = θt < β * watchdog_theta ||
+                    φt < watchdog_phi - γ * watchdog_theta
+                if ref_ok
+                    watchdog_active = false
+                    watchdog_trials = 0
+                    shortened_iterations = 0
+                    α = α0
+                    accepted = true
+                    watchdog_full = true
+                elseif watchdog_trials < opts.watchdog_max_trial_iterations
+                    watchdog_trials += 1
+                    α = α0
+                    accepted = true
+                    watchdog_full = true
+                else
+                    st.x .= watchdog_x
+                    st.s .= watchdog_s
+                    watchdog_active = false
+                    watchdog_trials = 0
+                    shortened_iterations = 0
+                    primal_inf, dual_inf, scale = _slacked_eval_residuals!(m, st, opts)
+                    continue
                 end
             else
-                φ = slacked_merit(m, st, xt, stt, opts; ν=ν)
-                if isfinite(φ) && φ <= φ0 + 1e-4 * α * dφ
-                    accepted = true
-                    break
-                end
+                st.x .= watchdog_x
+                st.s .= watchdog_s
+                watchdog_active = false
+                watchdog_trials = 0
+                shortened_iterations = 0
+                primal_inf, dual_inf, scale = _slacked_eval_residuals!(m, st, opts)
+                continue
             end
-            if α == α0 && mode === :direct
-                if opts.line_search === :filter
-                    # cE_trial/cI_trial were just evaluated for the trial
-                    h_trial = max(
-                        isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
-                        isempty(cI_trial) ? 0.0 :
-                        maximum(abs, cI_trial .+ stt; init=0.0),
-                    )
-                else
-                    eval_slacked_cons!(cE_trial, cI_trial, m, xt)
-                    h_trial = max(
-                        isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
-                        isempty(cI_trial) ? 0.0 :
-                        maximum(abs, cI_trial .+ stt; init=0.0),
-                    )
-                end
-                if h_trial >= h0
-                    sol0 = copy(st.sol)
-                    rhs0 = copy(st.rhs)
-                    ctx = opts.line_search === :filter ?
-                        (
-                            filter = slacked_filter,
-                            θ_cur = θ_cur,
-                            φbar_cur = φbar_cur,
-                            dφbar = dφbar,
-                            theta_upper = theta_upper,
-                            theta_min = theta_min,
-                        ) : nothing
-                    ok, αsoc, htype_soc = _slacked_soc!(
-                        st, m, opts, ν, φ0, dφ, α0,
-                        dx, ds, dlam, xt, stt, h_trial, cE_trial, cI_trial;
-                        filter_ctx = ctx,
-                    )
-                    copyto!(st.rhs, rhs0)
-                    if ok
-                        α = αsoc
-                        accepted = true
-                        htype = htype_soc
-                        break
-                    end
-                    st.sol .= sol0
-                end
+        elseif tiny_dir && primal_inf <= 1e-4
+            # tiny direction: accept the full step unchecked (IPOPT)
+            xt .= st.x .+ α0 .* dx
+            stt .= st.s .+ α0 .* ds
+            if all(>(0.0), stt) &&
+                isfinite(slacked_barrier_value(m, xt, stt, st.mu, opts))
+                α = α0
+                accepted = true
+                shortened_iterations = 0
             end
-            α *= 0.5
-        end
-        if htype
-            _slacked_filter_add!(
-                slacked_filter, θ_cur, φbar_cur, opts.filter_beta, opts.slacked_filter_gamma
-            )
         end
         if !accepted
-            if primal_inf <= 100 * opts.tol && dual_inf <= max(100 * opts.tol, 1e-4)
-                return _slacked_final_result(m, st, :converged, iter, opts)
+            while α > 1e-14
+                xt .= st.x .+ α .* dx
+                stt .= st.s .+ α .* ds
+                if is_filter
+                    φbt = slacked_barrier_value(m, xt, stt, st.mu, opts)
+                    if isfinite(φbt)
+                        θt = _slacked_filter_theta!(cE_trial, cI_trial, m, xt, stt)
+                        pred = -α * dφbar
+                        β = opts.filter_beta
+                        γ = opts.slacked_filter_gamma
+                        switching = pred > 0.0 &&
+                            α * ((-dφbar)^opts.switching_merit_exponent) >
+                            opts.switching_delta *
+                            max(θ_cur, 0.0)^opts.switching_infeasibility_exponent
+                        if θt < β * theta_upper
+                            if switching && θ_cur <= theta_min
+                                actual = φbar_cur - φbt
+                                if actual >=
+                                    opts.filter_armijo_fraction * max(0.0, pred)
+                                    accepted = true
+                                    break
+                                end
+                                other_rejections += 1
+                            else
+                                # IPOPT obj_max_inc: reject astronomical
+                                # objective increases of h-type iterates
+                                merit_ok = true
+                                if φbt > φbar_cur && isfinite(φbar_cur)
+                                    mag = abs(φbar_cur) > 10.0 ?
+                                        log10(abs(φbar_cur)) : 1.0
+                                    if opts.filter_merit_max_increase + mag <
+                                        log10(φbt - φbar_cur)
+                                        merit_ok = false
+                                    end
+                                end
+                                if merit_ok && θ_cur > 0.0 &&
+                                    (θt < β * θ_cur ||
+                                     φbt < φbar_cur - γ * θ_cur)
+                                    if _slacked_filter_acceptable(
+                                        slacked_filter, θt, φbt, β, γ
+                                    )
+                                        htype = true
+                                        accepted = true
+                                        break
+                                    else
+                                        filter_rejection = true
+                                    end
+                                end
+                                other_rejections += 1
+                            end
+                        else
+                            ub_rejections += 1
+                        end
+                    else
+                        other_rejections += 1
+                    end
+                else
+                    φ = slacked_merit(m, st, xt, stt, opts; ν=ν)
+                    if isfinite(φ) && φ <= φ0 + 1e-4 * α * dφ
+                        accepted = true
+                        break
+                    end
+                end
+                if α == α0 && mode === :direct
+                    if is_filter
+                        # cE_trial/cI_trial were just evaluated for the trial
+                        h_trial = max(
+                            isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
+                            isempty(cI_trial) ? 0.0 :
+                            maximum(abs, cI_trial .+ stt; init=0.0),
+                        )
+                    else
+                        eval_slacked_cons!(cE_trial, cI_trial, m, xt)
+                        h_trial = max(
+                            isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
+                            isempty(cI_trial) ? 0.0 :
+                            maximum(abs, cI_trial .+ stt; init=0.0),
+                        )
+                    end
+                    if h_trial >= h0
+                        sol0 = copy(st.sol)
+                        rhs0 = copy(st.rhs)
+                        ctx = is_filter ?
+                            (
+                                filter = slacked_filter,
+                                θ_cur = θ_cur,
+                                φbar_cur = φbar_cur,
+                                dφbar = dφbar,
+                                theta_upper = theta_upper,
+                                theta_min = theta_min,
+                            ) : nothing
+                        ok, αsoc, htype_soc = _slacked_soc!(
+                            st, m, opts, ν, φ0, dφ, α0,
+                            dx, ds, dlam, xt, stt, h_trial, cE_trial, cI_trial;
+                            filter_ctx = ctx,
+                        )
+                        copyto!(st.rhs, rhs0)
+                        if ok
+                            α = αsoc
+                            accepted = true
+                            htype = htype_soc
+                            break
+                        end
+                        st.sol .= sol0
+                    end
+                end
+                α *= 0.5
             end
-            # restoration fallback: if the line search deadlocks away from
-            # feasibility, project back to feasibility and restart the
-            # barrier/dual state from there
-            if primal_inf > max(10 * opts.tol, 1e-6) && restorations < 3
+        end
+        # filter upper-bound raise: a streak of steps whose only rejected
+        # trials violated the infeasibility upper bound adapts the ceiling
+        if accepted && is_filter && !watchdog_full
+            if ub_rejections > 0 && other_rejections == 0
+                ub_limited_streak += 1
+                trigger = opts.filter_ubd_raise_trigger
+                if trigger > 0 && ub_limited_streak >= trigger &&
+                    ub_raises < opts.filter_ubd_max_raises &&
+                    opts.filter_upper_bound_factor > 1.0
+                    newub = opts.filter_upper_bound_factor * theta_upper
+                    if isfinite(newub)
+                        theta_upper = newub
+                        ub_raises += 1
+                    end
+                    ub_limited_streak = 0
+                end
+            else
+                ub_limited_streak = 0
+            end
+        else
+            ub_limited_streak = 0
+        end
+        if htype
+            dropped = _slacked_filter_add!(
+                slacked_filter, θ_cur, φbar_cur, opts.filter_beta,
+                opts.slacked_filter_gamma, opts.filter_capacity,
+            )
+            isfinite(dropped) && (theta_upper = min(theta_upper, dropped))
+        end
+        # filter reset heuristic after a streak of accepted iterates that
+        # needed a filter-rejected trial
+        if accepted && is_filter
+            if filter_rejection
+                successive_filter_rejections += 1
+                if successive_filter_rejections >= opts.filter_reset_iteration_threshold &&
+                    filter_resets < opts.max_number_filter_resets
+                    empty!(slacked_filter)
+                    filter_resets += 1
+                    successive_filter_rejections = 0
+                end
+            else
+                successive_filter_rejections = 0
+            end
+        end
+        if !accepted
+            if time() - t0 > opts.max_time
+                return _slacked_final_result(
+                    m, st, :time_limit, iter, opts; reason=:time_limit
+                )
+            end
+            if primal_inf <= opts.projected_dual_factor * opts.tol &&
+                dual_inf <= max(100 * opts.tol, 1e-4)
+                return _slacked_final_result(
+                    m, st, :converged, iter, opts; reason=:acceptable
+                )
+            end
+            old_viol = _raw_violation_max(m, st.x)
+            if old_viol > max(10 * opts.tol, 1e-6) &&
+                restorations < opts.max_restorations
                 restorations += 1
                 x_old = copy(st.x)
-                _feasibility_stage!(m, st.x, opts; slacked=true)
-                cE_r = zeros(mE)
-                cI_r = zeros(mI)
-                eval_slacked_cons!(cE_r, cI_r, m, st.x)
-                viol_new = max(
-                    isempty(cE_r) ? 0.0 : maximum(abs, cE_r),
-                    isempty(cI_r) ? 0.0 : maximum(v -> max(v, 0.0), cI_r),
+                opts.verbose &&
+                    println("iter $iter: elastic restoration $restorations")
+                _feasibility_stage!(
+                    m, st.x, opts; slacked=true,
+                    max_iter=opts.restoration_max_iter,
+                    x_ref=x_old, prox=opts.restoration_prox_weight,
+                    margin=opts.slacked_feasibility_margin,
+                    stop_tol=max(10 * opts.tol, 1e-7),
+                    deadline=t0 + opts.max_time,
                 )
-                if viol_new < primal_inf
-                    st.s .= if opts.line_search === :filter
-                        [max(-cI_r[i], 1e-2) for i in 1:mI]
+                viol_new = _raw_violation_max(m, st.x)
+                target = max(opts.restoration_reduction_factor * old_viol, 10 * opts.tol)
+                # elastic restoration exit tests: sufficient violation
+                # reduction or reaching feasibility while improving
+                restored_ok = isfinite(viol_new) && viol_new < old_viol && viol_new <= target
+                if !restored_ok && isfinite(viol_new)
+                    restored_ok = viol_new <= max(10 * opts.tol, 1e-6) &&
+                        viol_new < old_viol
+                end
+                if restored_ok
+                    cE_r = zeros(mE)
+                    cI_r = zeros(mI)
+                    eval_slacked_cons!(cE_r, cI_r, m, st.x)
+                    st.s .= if is_filter
+                        [
+                            max(
+                                -cI_r[i] / (isempty(m.con_scale) ? 1.0 :
+                                    m.con_scale[mE + i]),
+                                1e-2,
+                            ) for i in 1:mI
+                        ]
                     else
                         [max(-cI_r[i] + 1.0, 1.0) for i in 1:mI]
                     end
                     fill!(st.lamE, 0.0)
+                    st.mu = opts.mu_init
                     for i in 1:mI
                         st.lamI[i] = st.mu / st.s[i]
                     end
-                    st.mu = opts.mu_init
                     _lsq_multipliers!(st, m, opts)
-                    if opts.line_search === :filter
+                    if is_filter
                         empty!(slacked_filter)
                         θr = _slacked_filter_theta!(
                             _theta0_work, _thetaI_work, m, st.x, st.s
@@ -1655,7 +2388,13 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                             opts.filter_upper_bound_factor * θr,
                         )
                         theta_min = opts.filter_small_infeasibility_factor * max(1.0, θr)
+                        ub_raises = 0
+                        ub_limited_streak = 0
+                        successive_filter_rejections = 0
                     end
+                    watchdog_active = false
+                    watchdog_trials = 0
+                    shortened_iterations = 0
                     st.last_E = Inf
                     nstall = 0
                     prev_dual = Inf
@@ -1664,16 +2403,31 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                     st.x .= x_old
                 end
             end
-            return _slacked_final_result(m, st, :diverged, iter, opts)
+            return _slacked_final_result(
+                m, st, :diverged, iter, opts; reason=:restoration_failed
+            )
+        end
+        if !watchdog_full
+            if α < 0.999 * α0 && α0 > 0.0
+                shortened_iterations += 1
+            else
+                shortened_iterations = 0
+            end
         end
         st.x .= st.x .+ α .* dx
         st.s .= st.s .+ α .* ds
         αd = opts.scale_duals_with_step_length ? α : 1.0
-        # keep lamI nonnegative with a dual fraction-to-boundary cap
+        τd = if opts.adaptive_tau && opts.line_search === :filter
+            max(opts.tau_min, 1.0 - min(st.mu, 1.0))
+        else
+            opts.tau
+        end
+        # keep lamI nonnegative with a dual fraction-to-boundary cap (the
+        # same adaptive τ as the primal rule on the filter path)
         @inbounds for i in 1:mI
             if dlamI[i] < 0.0
                 αmax_i = -st.lamI[i] / dlamI[i]
-                αmax_i >= 0.0 && (αd = min(αd, 0.995 * αmax_i))
+                αmax_i >= 0.0 && (αd = min(αd, τd * αmax_i))
             end
         end
         αd = max(αd, 0.0)
@@ -1682,11 +2436,12 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # positivity is safeguarded by the separate dual step length above
         st.lamI .+= αd .* dlamI
         st.lamI .= max.(st.lamI, 0.0)
-        # μ-aware slack floor: the fixed s_min clamp freezes the slacks far
-        # above the central path once μ falls below it (s* ≈ μ/λ*), pinning
-        # the implied multipliers λI = μ/s near zero and turning the Σ block
-        # μ/s² into a damping wall for the multiplier updates.
-        st.s .= max.(st.s, min(opts.s_min, 1e-3 * st.mu))
+        # μ-aware slack floor: keep only a tiny numerical floor so active
+        # slacks can follow the central path s* ≈ μ/λ* even for large scaled
+        # multipliers (the earlier 1e-3μ clamp capped λ* at ~1e3 and pinned
+        # the Newton step to the floor in the OPF endgame).
+        sfloor = max(1e-300, min(opts.s_min, 1e-12 * st.mu))
+        st.s .= max.(st.s, sfloor)
         # the adaptive τ (→ 1 as μ → 0) can round a step exactly onto a
         # bound once the (1-τ) slack falls below the FP resolution; move
         # the bound outward instead of letting the barrier Hessian see a
@@ -1740,10 +2495,13 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         end
 
         opts.verbose && println(
-            "iter $iter: mu = $(st.mu), primal_inf = $primal_inf, dual = $dual_inf, f = $(st.f)",
+            "iter $iter: mu = $(st.mu), primal_inf = $primal_inf, dual = $dual_inf, " *
+            "f = $(st.f), alpha = $(α), alpha_d = $(αd), theta = $(θ_cur)",
         )
         if time() - t0 > opts.max_time
-            return _slacked_final_result(m, st, :max_iter, iter, opts)
+            return _slacked_final_result(
+                m, st, :time_limit, iter, opts; reason=:time_limit
+            )
         end
         # global stall: at the terminal barrier, the state has stopped
         # moving (frozen objective and residuals) — further iterations
@@ -1751,7 +2509,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # practical-convergence upgrade instead of burning max_iter
         fhist[iter % 3 + 1] = st.f
         fwindow = abs(st.f - fhist[(iter + 1) % 3 + 1]) <= 1e-8 * max(abs(st.f), 1.0)
-        if st.mu <= opts.mu_min
+        if st.mu <= opts.mu_min && primal_inf <= max(10 * opts.tol, 1e-8)
             if fwindow && abs(dual_inf - prev_dual) <= 1e-8 * max(dual_inf, 1.0)
                 nstall += 1
             else
@@ -1765,36 +2523,77 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
 end
 
 function _slacked_final_result(
-    m::IPMModel, st::SlackedState, status::Symbol, iterations::Int, opts::IPMOptions
+    m::IPMModel, st::SlackedState, status::Symbol, iterations::Int, opts::IPMOptions;
+    reason::Union{Nothing,Symbol}=nothing,
 )
+    # compute truthful final residuals for every termination status
+    primal_inf = _raw_violation_max(m, st.x)
+    rstat = zeros(length(st.gf))
+    _slacked_stationarity!(rstat, m, st)
+    dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
+    gf_true = zeros(m.n)
+    _objective_gradient(m, st.x, gf_true)
+    m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
+    dual_proj = _projected_dual(m, st.x, gf_true)
+    proj_scale = max(1.0, maximum(abs, gf_true; init = 0.0))
+    proj_tol = max(
+        opts.projected_dual_factor * opts.tol * proj_scale,
+        opts.projected_dual_tolerance,
+    )
+    upgraded = false
     if status in (:diverged, :max_iter)
-        cI_all = zeros(NonconvexInteriorPoint.mI(m))
-        cE_all = zeros(st.mE)
-        eval_nonlinear_cons!(cE_all, cI_all, m, st.x)
-        eval_linear_cons!(cE_all, cI_all, m, st.x)
-        primal_inf = max(
-            isempty(cE_all) ? 0.0 : maximum(abs, cE_all),
-            isempty(cI_all) ? 0.0 : maximum(v -> max(v, 0.0), cI_all),
-            _set_violation(m, st.x),
-        )
-        rstat = zeros(length(st.gf))
-        _slacked_stationarity!(rstat, m, st)
-        dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
-        # the projected test uses the true objective gradient: the explicit
-        # multipliers in rstat and the barrier terms must not be
-        # double-counted by the NNLS
-        gf_true = zeros(m.n)
-        _objective_gradient(m, st.x, gf_true)
-        m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
-        dual_proj = _projected_dual(m, st.x, gf_true)
-        proj_scale = max(1.0, maximum(abs, gf_true; init = 0.0))
-        if primal_inf <= max(100 * opts.tol, 1e-6) &&
-            dual_proj <= max(100 * opts.tol * proj_scale, 1e-4)
+        if primal_inf <= max(100 * opts.tol, 1e-6) && dual_proj <= proj_tol
             status = :converged
+            upgraded = true
         end
     end
     fmin = m.obj === nothing ? 0.0 : Float64(m.obj(st.x))
-    return IPMResult(copy(st.x), fmin, status, m.counter[], iterations)
+    reason_final = if reason !== nothing
+        reason
+    elseif status === :converged
+        upgraded ? :acceptable : :optimal
+    elseif status === :diverged
+        :restoration_failed
+    elseif status === :time_limit
+        :time_limit
+    else
+        status
+    end
+    comp = isempty(st.lamI) ? 0.0 :
+        maximum(abs, st.lamI[i] * st.s[i] for i in eachindex(st.lamI); init = 0.0)
+    lbdual = zeros(m.n)
+    ubdual = zeros(m.n)
+    if opts.barrier.box && (m.strict[] || _slacked_strict_feasible(m, st.x, opts))
+        @inbounds for i in 1:m.n
+            m.fixed_bounds[i] && continue
+            if isfinite(m.xl[i])
+                d = st.x[i] - m.xl[i]
+                d > 0 && (lbdual[i] = st.mu / d)
+            end
+            if isfinite(m.xu[i])
+                d = m.xu[i] - st.x[i]
+                d > 0 && (ubdual[i] = st.mu / d)
+            end
+        end
+    end
+    duals = (;
+        equality = copy(st.lamE),
+        inequality = copy(st.lamI),
+        lower_bounds = lbdual,
+        upper_bounds = ubdual,
+    )
+    residuals = (;
+        primal_inf,
+        dual_inf,
+        projected_dual_inf = dual_proj,
+        complementarity = comp,
+        barrier_mu = st.mu,
+        scaled = !isempty(m.con_scale) || m.obj_scale != 1.0,
+    )
+    return IPMResult(
+        copy(st.x), fmin, status, m.counter[], iterations,
+        duals, copy(st.s), residuals, reason_final, st.mu, 0.0,
+    )
 end
 
 # Offset of the k-th slacked nonlinear inequality constraint within the λI
@@ -1820,7 +2619,7 @@ mutable struct SlackedKKTOp
     δc::Float64
     σx::Vector{Float64}
     precond::Vector{Float64}
-    Jsl::Any # cached slacked Jacobian [slacked I; equality E] (JuMP models)
+    Jsl::Any # cached sparse slacked Jacobian [equalities; slacked I]
 end
 
 function SlackedKKTOp(
@@ -1835,7 +2634,7 @@ function SlackedKKTOp(
     @inbounds for i in 1:mI
         d[n + mE + i] += st.s[i]^2 / st.mu
     end
-    Jsl = m.jump === nothing ? nothing : _jump_slacked_jacobian(m, st.x)
+    Jsl = m.jump === nothing ? nothing : _jump_slacked_jacobian_sparse(m, st.x)
     return SlackedKKTOp(m, st, opts, δw, δc, σx, d, Jsl)
 end
 
@@ -1853,9 +2652,11 @@ function LinearAlgebra.mul!(y, op::SlackedKKTOp, u)
     yλ = view(y, (n + 1):(n + mE + mI))
     # (1,1)
     if m.jump !== nothing
-        _jump_slacked_lagrangian_hessprod!(yx, m, st.x, dx, st.lamE, st.lamI)
+        _jump_slacked_lagrangian_hessprod!(
+            yx, m, st.x, dx, st.lamE, st.lamI; mu=st.mu, opts=op.opts
+        )
     else
-        hvp!(yx, _slacked_lagrangian(m, st.lamE, st.lamI), st.x, dx)
+        hvp!(yx, _slacked_lagrangian(m, st.lamE, st.lamI; mu=st.mu, opts=op.options), st.x, dx)
     end
     for (k, (c, set, mode)) in enumerate(m.setcons)
         effm = _eff_mode(mode, st.mu, op.opts)
@@ -1870,9 +2671,9 @@ function LinearAlgebra.mul!(y, op::SlackedKKTOp, u)
     end
     # (1,2): J' dλ (dλ layout is [equality rows; slacked ineq rows])
     if m.jump !== nothing
-        Jsl = op.Jsl::Matrix{Float64} # rows [slacked I; equality E]
-        mul!(yx, view(Jsl, (mI + 1):(mI + mE), :)', view(dλ, 1:mE), 1.0, 1.0)
-        mul!(yx, view(Jsl, 1:mI, :)', view(dλ, (mE + 1):(mE + mI)), 1.0, 1.0)
+        Jsl = op.Jsl # sparse rows [equalities; slacked inequalities]
+        mul!(yx, view(Jsl, 1:mE, :)', view(dλ, 1:mE), 1.0, 1.0)
+        mul!(yx, view(Jsl, (mE + 1):(mE + mI), :)', view(dλ, (mE + 1):(mE + mI)), 1.0, 1.0)
     else
         offset = 1
         for (k, c) in enumerate(m.nleqs)
@@ -1898,9 +2699,9 @@ function LinearAlgebra.mul!(y, op::SlackedKKTOp, u)
     end
     # (2,1): J dx
     if m.jump !== nothing
-        Jsl = op.Jsl::Matrix{Float64}
-        mul!(view(yλ, 1:mE), view(Jsl, (mI + 1):(mI + mE), :), dx)
-        mul!(view(yλ, (mE + 1):(mE + mI)), view(Jsl, 1:mI, :), dx)
+        Jsl = op.Jsl
+        mul!(view(yλ, 1:mE), view(Jsl, 1:mE, :), dx)
+        mul!(view(yλ, (mE + 1):(mE + mI)), view(Jsl, (mE + 1):(mE + mI), :), dx)
     else
         offset = 1
         for (k, c) in enumerate(m.nleqs)

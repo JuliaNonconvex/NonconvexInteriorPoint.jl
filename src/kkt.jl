@@ -34,12 +34,10 @@ mutable struct IPMState
     mu::Float64
     last_E::Float64 # previous barrier KKT error (stagnation detection)
     filter::Vector{Tuple{Float64,Float64}} # (θ, f) filter pairs (:filter line search)
-    # buffers
+    # buffers (dense K/J allocated lazily; sparse/Krylov paths skip them)
     K::Matrix{Float64}
     rhs::Vector{Float64}
     sol::Vector{Float64}
-    vals::Vector{Float64}
-    V::Matrix{Float64}
 end
 
 function IPMState(m::IPMModel, x::Vector{Float64}, mu::Float64)
@@ -63,13 +61,25 @@ function IPMState(m::IPMModel, x::Vector{Float64}, mu::Float64)
         mu,
         Inf,
         [(1e8, -Inf)],
-        zeros(N, N),
+        zeros(0, 0),
         zeros(N),
         zeros(N),
-        zeros(N),
-        zeros(N, N),
     )
     return st
+end
+
+function _ensure_ipm_jacobian!(st::IPMState)
+    if size(st.J) != (st.mE, st.n)
+        st.J = zeros(st.mE, st.n)
+    end
+    return st.J
+end
+function _ensure_ipm_kkt!(st::IPMState)
+    N = st.n + st.mE
+    if size(st.K) != (N, N)
+        st.K = zeros(N, N)
+    end
+    return st.K
 end
 
 # Slack values at x (exact): sᵢ = -cIᵢ(x), box distances. (Called outside AD.)
@@ -588,20 +598,18 @@ function _eq_lagrangian_hvp(m::IPMModel, x::AbstractVector, lamE::AbstractVector
     return y
 end
 
-function assemble_kkt_dense!(
-    st::IPMState, m::IPMModel, opts::IPMOptions, δw::Float64, δc::Float64
+function _assemble_kkt_hessian_dense!(
+    H::AbstractMatrix, m::IPMModel, st::IPMState, opts::IPMOptions
 )
-    n, mE = st.n, st.mE
-    N = n + mE
-    fill!(st.K, 0.0)
+    n = st.n
     m.counter[] += 2 * (length(m.nleqs) + length(m.nlineqs) + length(m.setcons))
-    H = if m.jump !== nothing
-        _jump_barrier_hessian!(zeros(n, n), m, st.x, st.mu, opts)
+    if m.jump !== nothing
+        _jump_barrier_hessian!(H, m, st.x, st.mu, opts)
     else
+        fill!(H, 0.0)
         try
-            value_hessian(_barrier_closure(m, st.mu, opts), st.x)
+            copyto!(H, value_hessian(_barrier_closure(m, st.mu, opts), st.x))
         catch
-            zeros(n, n)
         end
     end
     if m.jump !== nothing
@@ -614,8 +622,19 @@ function assemble_kkt_dense!(
         end
     end
     _add_eq_lagrangian_hessian!(H, m, st.x, st.lamE)
+    return H
+end
+
+function assemble_kkt_dense!(
+    st::IPMState, m::IPMModel, opts::IPMOptions, δw::Float64, δc::Float64
+)
+    n, mE = st.n, st.mE
+    N = n + mE
+    assemble_jacobian!(st, m)
+    _ensure_ipm_kkt!(st)
+    fill!(st.K, 0.0)
     K11 = view(st.K, 1:n, 1:n)
-    copyto!(K11, H)
+    _assemble_kkt_hessian_dense!(K11, m, st, opts)
     @inbounds for i in 1:n
         K11[i, i] += δw
     end
@@ -636,6 +655,7 @@ end
 
 # Assemble the dense equality Jacobian (rows: nl eq; lin eq).
 function assemble_jacobian!(st::IPMState, m::IPMModel)
+    _ensure_ipm_jacobian!(st)
     nji, nje = m.jump === nothing ? (0, 0) : (m.n_jump_ineq, m.n_jump_eq)
     if nji + nje > 0
         # the evaluator's Jacobian in one pass for the JuMP rows (which
@@ -1104,6 +1124,158 @@ function _ldl_truncated_solve!(sol::AbstractVector, F, rhs::AbstractVector, thre
     # unknowns (the LDLFactorizations convention, b[P] = y)
     sol[F.P] .= y
     return sol
+end
+
+# Generic sparse KKT path for models that are not eligible for the cached
+# pure-evaluator pattern (mixed JuMP/native models, native-only models,
+# linear-inequality rows, relaxed penalties). The dense Hessian/Jacobian
+# blocks are converted to sparse triplets, so the O(N³) dense factorization
+# is avoided on large mixed/native models.
+function _can_use_generic_sparse_kkt(m::IPMModel, opts::IPMOptions; slacked::Bool=false)
+    # set/PSD constraints contribute dense semidefinite Hessians; keep the
+    # dense path for them
+    isempty(m.setcons) || return false
+    return true
+end
+
+function _scaled_sparse_kkt_matrices(
+    H::AbstractMatrix,
+    J::AbstractMatrix,
+    s::AbstractVector,
+    δw::Float64,
+    δc::Float64,
+    n::Int,
+    mE::Int,
+    mI::Int;
+    slacked::Bool=false,
+    sval::AbstractVector=Float64[],
+    mu::Float64=1.0,
+)
+    N = n + mE + mI
+    If = Int[]
+    Jf = Int[]
+    Vf = Float64[]
+    Iu = Int[]
+    Ju = Int[]
+    Vu = Float64[]
+    add_sym! = (i::Int, j::Int, val::Float64) -> begin
+        val == 0.0 && return
+        val2 = val / (s[i] * s[j])
+        push!(If, i); push!(Jf, j); push!(Vf, val2)
+        if i != j
+            push!(If, j); push!(Jf, i); push!(Vf, val2)
+        end
+        if i <= j
+            push!(Iu, i); push!(Ju, j); push!(Vu, val2)
+        else
+            push!(Iu, j); push!(Ju, i); push!(Vu, val2)
+        end
+    end
+    if H isa SparseMatrixCSC
+        @inbounds for col in 1:n
+            for p in nzrange(H, col)
+                row = H.rowval[p]
+                row <= col || continue
+                add_sym!(row, col, H.nzval[p])
+            end
+        end
+        @inbounds for i in 1:n
+            add_sym!(i, i, δw)
+        end
+    else
+        @inbounds for j in 1:n
+            for i in 1:j
+                val = H[i, j]
+                i == j && (val += δw)
+                add_sym!(i, j, val)
+            end
+        end
+    end
+    mcon = size(J, 1)
+    if J isa SparseMatrixCSC
+        @inbounds for j in 1:n
+            for p in nzrange(J, j)
+                r = J.rowval[p]
+                add_sym!(j, n + r, J.nzval[p])
+            end
+        end
+    else
+        @inbounds for j in 1:n
+            for r in 1:mcon
+                val = J[r, j]
+                val == 0.0 && continue
+                add_sym!(j, n + r, val)
+            end
+        end
+    end
+    @inbounds for i in 1:mE
+        add_sym!(n + i, n + i, -δc)
+    end
+    @inbounds for i in 1:mI
+        d = -δc - (slacked ? sval[i]^2 / mu : 0.0)
+        add_sym!(n + mE + i, n + mE + i, d)
+    end
+    Kfull = sparse(If, Jf, Vf, N, N)
+    Kupper = sparse(Iu, Ju, Vu, N, N)
+    return Kfull, Kupper
+end
+
+function solve_kkt_sparse_generic!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8)
+    n, mE = st.n, st.mE
+    _ensure_ipm_jacobian!(st)
+    assemble_jacobian!(st, m)
+    H = zeros(n, n)
+    _assemble_kkt_hessian_dense!(H, m, st, opts)
+    δc = δc0
+    δw = 1e-10
+    for trial in 1:14
+        diagK = Vector{Float64}(undef, n + mE)
+        @inbounds for i in 1:n
+            diagK[i] = H[i, i] + δw
+        end
+        @inbounds for i in 1:mE
+            diagK[n + i] = -δc
+        end
+        svec = sqrt.(max.(abs.(diagK), 1e-20))
+        Kfull, Kupper = _scaled_sparse_kkt_matrices(
+            H, st.J, svec, δw, δc, n, mE, 0; slacked=false
+        )
+        okf = try
+            F = LDLFactorizations.ldl(Symmetric(Kupper))
+            D = F.d
+            dmax = maximum(abs, D)
+            npos = count(>(1e-12 * dmax), D)
+            nneg = count(<(-1e-12 * dmax), D)
+            if npos == n && npos + nneg == size(Kupper, 1) &&
+                minimum(abs, D) > _SPARSE_PIVOT_RATIO * dmax
+                rhs_s = st.rhs ./ svec
+                sols = zeros(length(rhs_s))
+                _ldl_truncated_solve!(sols, F, rhs_s, 1e-14)
+                for _ in 1:2
+                    r = rhs_s .- Kfull * sols
+                    norm(r) <= 1e-12 * max(norm(rhs_s), 1.0) && break
+                    corr = zeros(length(rhs_s))
+                    _ldl_truncated_solve!(corr, F, r, 1e-14)
+                    sols .+= corr
+                end
+                relres = norm(Kfull * sols - rhs_s) / max(norm(rhs_s), 1.0)
+                if isfinite(relres) && relres <= 1e-8
+                    st.sol .= sols ./ svec
+                    true
+                else
+                    false
+                end
+            else
+                false
+            end
+        catch
+            false
+        end
+        okf && return true
+        δc *= 10.0
+        δw = max(δw * 100.0, 1e-4)
+    end
+    return false
 end
 
 function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8)

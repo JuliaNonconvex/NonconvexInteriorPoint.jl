@@ -87,6 +87,17 @@ mutable struct IPMModel
     # con_scale[i] in the dense [equalities; slacked inequalities] layout.
     obj_scale::Float64
     con_scale::Vector{Float64}
+    # pristine copies of the variable bounds: the solver performs temporary
+    # outward bound relaxations (`_relax_bounds_around!`) and must not leak
+    # them across solves
+    xl_orig::Vector{Float64}
+    xu_orig::Vector{Float64}
+end
+
+function _reset_bounds!(m::IPMModel)
+    copyto!(m.xl, m.xl_orig)
+    copyto!(m.xu, m.xu_orig)
+    return m
 end
 
 mE(m::IPMModel) = n_eq_nl(m) + n_eq_lin(m)
@@ -577,6 +588,8 @@ function build_ipm_model(m::AbstractModel, opts::IPMOptions)
         nothing,
         1.0,
         Float64[],
+        copy(xl),
+        copy(xu),
     )
 end
 
