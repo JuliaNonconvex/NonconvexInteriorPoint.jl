@@ -95,8 +95,11 @@ function slacked_barrier_value(
         g = zeros(jm.nineq + jm.neq)
         NonconvexCore.jump_constraint_values!(jm, g, x)
         rowsbar = ineq_barrier_rows(m)
+        # rowsbar spans all constraints (JuMP + native + linear); g only
+        # holds the evaluator rows, so index only its inequality block here
+        jump_rows = [i for i in 1:min(jm.nineq, length(rowsbar)) if rowsbar[i]]
         vcat(
-            g[findall(rowsbar)],
+            g[jump_rows],
             [
                 _vec(c(x)) for (k, c) in enumerate(m.nlineqs) if
                 (nji > 0 ? k > 1 : true) && m.nlineq_barrier[k]
@@ -201,6 +204,7 @@ function slacked_barrier_gradient!(
     feasible = all(v -> v <= -ε, ineq_vals)
     if sel.box
         @inbounds for i in 1:m.n
+            m.fixed_bounds[i] && continue
             isfinite(m.xl[i]) && (x[i] - m.xl[i] <= ε && (feasible = false))
             isfinite(m.xu[i]) && (m.xu[i] - x[i] <= ε && (feasible = false))
         end
@@ -216,7 +220,7 @@ function slacked_barrier_gradient!(
         w = -_scalar_barrier_deriv.(-v, mu, sel.ineq_type)
         jtprod!(g, c, x, w)
     end
-    if m.linAineq !== nothing && any(.!m.lin_ineq_barrier)
+    if m.linAineq !== nothing && any(m.lin_ineq_barrier)
         v = m.linAineq * x .- m.linbineq
         mask = m.lin_ineq_barrier
         w = -_scalar_barrier_deriv.(-v[mask], mu, sel.ineq_type)
@@ -224,6 +228,7 @@ function slacked_barrier_gradient!(
     end
     if sel.box
         @inbounds for i in 1:m.n
+            m.fixed_bounds[i] && continue
             if isfinite(m.xl[i])
                 g[i] += _scalar_barrier_deriv(x[i] - m.xl[i], mu, sel.box_type)
             end
@@ -608,10 +613,10 @@ function _slacked_sparse_cache(m::IPMModel, st::SlackedState)
     return SparseKKTCache(I, J, pos, F, zeros(length(I)), N)
 end
 
-# The sparse slacked Jacobian: the slacked ineq rows (non-barriered) then
-# the equality rows, in the λ = [λE; λI] split order the dense path uses.
-# The sparse slacked Jacobian in the dense λ layout [equality rows; linear
-# pins; slacked ineq rows], matching st.cE/st.cI and the λE/λI block split.
+# The sparse slacked Jacobian in the dense layout [evaluator equality rows;
+# linear-equality pins; evaluator slacked inequality rows], matching st.cE/
+# st.cI and the λE/λI block split. (Callers restrict this path to pure
+# evaluator models via _can_use_sparse_kkt.)
 function _jump_slacked_jacobian_sparse(m::IPMModel, x::AbstractVector)
     jm = m.jump
     J = NonconvexCore.jump_jacobian(jm, x)
@@ -726,13 +731,16 @@ function solve_slacked_kkt_sparse!(
 end
 
 function solve_slacked_kkt_dense!(
-    st::SlackedState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8
+    st::SlackedState, m::IPMModel, opts::IPMOptions;
+    δc0::Float64=1e-8, keep_rhs::Bool=false,
 )
     n = st.n
     δc = δc0
     δw = 1e-10
+    rhs0 = keep_rhs ? copy(st.rhs) : nothing
     for trial in 1:14
         assemble_slacked_kkt!(st, m, opts, δw, δc)
+        rhs0 === nothing || copyto!(st.rhs, rhs0)
         if _scaled_eigen_kkt_solve!(st, n)
             return true
         end
@@ -902,8 +910,9 @@ function _slacked_soc!(
         # the SOC RHS directly. NOTE: the dense solve functions must NOT be
         # used here — they re-assemble the RHS from the state and would
         # discard the SOC right-hand side.
-        ok = if m.jump !== nothing && n + mE + mI > 600
-            solve_slacked_kkt_sparse!(st, m, opts) || _scaled_eigen_kkt_solve!(st, n)
+        ok = if _can_use_sparse_kkt(m, opts; slacked=true) && n + mE + mI > 600
+            solve_slacked_kkt_sparse!(st, m, opts) ||
+                solve_slacked_kkt_dense!(st, m, opts; keep_rhs=true)
         else
             _scaled_eigen_kkt_solve!(st, n)
         end
@@ -1011,11 +1020,96 @@ function _lsq_augmented_solve(J::AbstractMatrix, gf::AbstractVector, δ::Float64
     return view(sol, (n + 1):(n + m))
 end
 
+# Stationarity residual r_x = g + J_E' yE + J_I' yI (each block once).
+function _slacked_stationarity!(rstat::AbstractVector, m::IPMModel, st::SlackedState)
+    copyto!(rstat, st.gf)
+    if m.jump !== nothing
+        # _jump_slacked_jacobian returns [slacked inequalities; equalities]
+        Jsl = _jump_slacked_jacobian(m, st.x)
+        mul!(rstat, Jsl', [st.lamI; st.lamE], 1.0, 1.0)
+    else
+        _jteq_λ!(rstat, m, st.x, st.lamE)
+        for (k, c) in enumerate(m.nlineqs)
+            m.nlineq_barrier[k] && continue
+            d = getdim(c)
+            jtprod!(
+                rstat,
+                c,
+                st.x,
+                view(st.lamI, _lamI_offset(m, k):(_lamI_offset(m, k) + d - 1)),
+            )
+        end
+        if m.linAineq !== nothing && any(.!m.lin_ineq_barrier)
+            mask = m.lin_ineq_barrier
+            n_nl_sl = sum(
+                getdim(c) for (c, b) in zip(m.nlineqs, m.nlineq_barrier) if !b; init=0
+            )
+            As = m.linAineq[.!mask, :]
+            mul!(
+                rstat,
+                As',
+                view(st.lamI, (n_nl_sl + 1):(n_nl_sl + size(As, 1))),
+                1.0,
+                1.0,
+            )
+        end
+    end
+    return rstat
+end
+
+# Fill the slacked KKT right-hand side from the current state without
+# requiring the dense Jacobian st.J (sparse/Krylov paths).
+function _fill_slacked_rhs!(st::SlackedState, m::IPMModel)
+    n, mE, mI = st.n, st.mE, st.mI
+    rstat = zeros(n)
+    _slacked_stationarity!(rstat, m, st)
+    st.rhs[1:n] .= .-rstat
+    st.rhs[(n + 1):(n + mE)] .= .-st.cE
+    @inbounds for i in 1:mI
+        st.rhs[n + mE + i] =
+            -st.cI[i] + (st.s[i]^2 * st.lamI[i] / st.mu - 2 * st.s[i])
+    end
+    return st.rhs
+end
+
+# Evaluate objective/barrier gradient/constraint residuals at st.x and
+# return the primal feasibility, stationarity, and gradient-scale measures.
+function _slacked_eval_residuals!(m::IPMModel, st::SlackedState, opts::IPMOptions)
+    st.f = _aug_objective(m, st.x)
+    m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
+    slacked_barrier_gradient!(st.gf, m, st.x, st.s, st.mu, opts)
+    eval_slacked_cons!(st.cE, st.cI, m, st.x)
+    cI_all = zeros(NonconvexInteriorPoint.mI(m))
+    cE_all = zeros(st.mE)
+    eval_nonlinear_cons!(cE_all, cI_all, m, st.x)
+    eval_linear_cons!(cE_all, cI_all, m, st.x)
+    primal_inf = max(
+        isempty(cE_all) ? 0.0 : maximum(abs, cE_all),
+        isempty(cI_all) ? 0.0 : maximum(v -> max(v, 0.0), cI_all),
+        _set_violation(m, st.x),
+    )
+    rstat = zeros(length(st.gf))
+    _slacked_stationarity!(rstat, m, st)
+    dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
+    scale = max(1.0, isempty(st.gf) ? 0.0 : maximum(abs, st.gf))
+    return primal_inf, dual_inf, scale
+end
+
 function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     n = m.n
     mE = NonconvexInteriorPoint.mE(m)
     mI = n_slacked_rows(m)
     mode = _solver_mode(m, opts)
+    if mode === :direct
+        for em in vcat(m.nleq_modes, m.nlineq_modes, Symbol[s[3] for s in m.setcons])
+            em === :dense || throw(
+                ArgumentError(
+                    "linear_solver = :direct requires all constraints to be " *
+                    "dense; found mode :$(em). Use linear_solver = :krylov or :auto.",
+                ),
+            )
+        end
+    end
     t0 = time()
     x = _init_x!(copy(x0), m, opts)
     for (k, (c, set, em)) in enumerate(m.setcons)
@@ -1053,81 +1147,33 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
 
     for iter in 1:opts.max_iter
         # --- evaluate ---
-        st.f = _aug_objective(m, st.x)
-        m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
-        slacked_barrier_gradient!(st.gf, m, st.x, st.s, st.mu, opts)
-        eval_slacked_cons!(st.cE, st.cI, m, st.x)
+        primal_inf, dual_inf, scale = _slacked_eval_residuals!(m, st, opts)
         mode === :direct && assemble_slacked_jacobian!(st, m)
 
         # --- convergence ---
-        # true primal feasibility uses all ineq rows (barriered + slacked)
-        cI_all = zeros(NonconvexInteriorPoint.mI(m))
-        cE_all = zeros(mE)
-        eval_nonlinear_cons!(cE_all, cI_all, m, st.x)
-        eval_linear_cons!(cE_all, cI_all, m, st.x)
-        primal_inf = max(
-            isempty(cE_all) ? 0.0 : maximum(abs, cE_all),
-            isempty(cI_all) ? 0.0 : maximum(v -> max(v, 0.0), cI_all),
-            _set_violation(m, st.x),
-        )
-        rstat = copy(st.gf)
-        _jteq_λ!(rstat, m, st.x, st.lamE)
-        if m.jump !== nothing
-            Jsl = _jump_slacked_jacobian(m, st.x)
-            mul!(rstat, Jsl', [st.lamI; st.lamE], 1.0, 1.0)
-        else
-            for (k, c) in enumerate(m.nlineqs)
-                m.nlineq_barrier[k] && continue
-                d = getdim(c)
-                jtprod!(
-                    rstat,
-                    c,
-                    st.x,
-                    view(st.lamI, _lamI_offset(m, k):(_lamI_offset(m, k) + d - 1)),
-                )
-            end
-            if m.linAineq !== nothing && any(.!m.lin_ineq_barrier)
-                mask = m.lin_ineq_barrier
-                n_nl_sl = sum(
-                    getdim(c) for (c, b) in zip(m.nlineqs, m.nlineq_barrier) if !b; init=0
-                )
-                As = m.linAineq[.!mask, :]
-                mul!(
-                    rstat,
-                    As',
-                    view(st.lamI, (n_nl_sl + 1):(n_nl_sl + size(As, 1))),
-                    1.0,
-                    1.0,
-                )
-            end
-        end
-        dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
-        scale = max(1.0, isempty(st.gf) ? 0.0 : maximum(abs, st.gf))
-        if st.mu <= 1e-9 && primal_inf <= opts.tol && dual_inf <= max(100 * opts.tol, 1e-4)
-            return _slacked_final_result(m, st, :converged, iter, opts)
-        end
         if st.mu <= opts.mu_min && primal_inf <= opts.tol && dual_inf <= opts.tol * scale
             return _slacked_final_result(m, st, :converged, iter, opts)
         end
-        # practical convergence once the barrier has essentially vanished:
-        # the projected (NNLS) stationarity covers degenerate active sets
-        # (cost-piece definitions) where the raw residual cannot shrink
-        if st.mu <= 1e-5 && primal_inf <= opts.tol
-            if dual_inf <= max(opts.tol * scale, 1e-4)
+        # practical convergence only at the terminal barrier: the projected
+        # (NNLS) stationarity covers degenerate active sets (cost-piece
+        # definitions) where the raw residual cannot shrink further
+        if st.mu <= opts.mu_min && primal_inf <= opts.tol
+            if dual_inf <= max(100 * opts.tol * scale, 1e-6)
                 return _slacked_final_result(m, st, :converged, iter, opts)
             end
             gf_true = zeros(m.n)
             _objective_gradient(m, st.x, gf_true)
             dual_proj = _projected_dual(m, st.x, gf_true)
-            if dual_proj <= max(opts.tol * scale, 1e-4)
+            if dual_inf <= max(100 * opts.tol * scale, 1e-6) &&
+                dual_proj <= max(opts.tol * scale, 1e-6)
                 return _slacked_final_result(m, st, :converged, iter, opts)
             end
         end
 
         # --- KKT solve ---
-        assemble_slacked_kkt!(st, m, opts, 0.0, 1e-8)
+        _fill_slacked_rhs!(st, m)
         ok = if mode === :direct
-            if m.jump !== nothing && n + mE + mI > 600
+            if _can_use_sparse_kkt(m, opts; slacked=true) && n + mE + mI > 600
                 solve_slacked_kkt_sparse!(st, m, opts) ||
                     solve_slacked_kkt_dense!(st, m, opts)
             else
@@ -1147,6 +1193,14 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                     catch
                         zeros(n, n)
                     end
+                end
+                for (k, (c, set, mode2)) in enumerate(m.setcons)
+                    Hh = similar(H)
+                    sd_barrier_hess_x!(
+                        Hh, c, set, st.x, Val(_eff_mode(mode2, st.mu, opts)),
+                        opts.barrier.sd_type, opts,
+                    )
+                    H .+= st.mu .* Hh
                 end
                 σx = _slacked_sigma_x(st, m, opts)
                 @inbounds for i in 1:n
@@ -1239,6 +1293,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                     # failed SOC leaves the Newton direction intact for the
                     # remaining backtracking trials
                     sol0 = copy(st.sol)
+                    rhs0 = copy(st.rhs)
                     ok, αsoc = _slacked_soc!(
                         st,
                         m,
@@ -1256,6 +1311,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                         cE_trial,
                         cI_trial,
                     )
+                    copyto!(st.rhs, rhs0)
                     if ok
                         α = αsoc
                         accepted = true
@@ -1294,6 +1350,9 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # zero slack (Ipopt's AdjustVariableBounds / Uno's
         # relax_bounds_around)
         _relax_bounds_around!(m, st.x, st.mu)
+        # recompute residuals at the accepted point before the μ update
+        # (never mix pre-step primal/stationarity values with post-step duals)
+        primal_inf, dual_inf, scale = _slacked_eval_residuals!(m, st, opts)
 
         # --- μ update (Ipopt Eq. 7, the Uno/Ipopt scalings) with a
         # stagnation escape ---
@@ -1375,23 +1434,8 @@ function _slacked_final_result(
             isempty(cI_all) ? 0.0 : maximum(v -> max(v, 0.0), cI_all),
             _set_violation(m, st.x),
         )
-        rstat = copy(st.gf)
-        _jteq_λ!(rstat, m, st.x, st.lamE)
-        if m.jump !== nothing
-            Jsl = _jump_slacked_jacobian(m, st.x)
-            mul!(rstat, Jsl', [st.lamI; st.lamE], 1.0, 1.0)
-        else
-            for (k, c) in enumerate(m.nlineqs)
-                m.nlineq_barrier[k] && continue
-                d = getdim(c)
-                jtprod!(
-                    rstat,
-                    c,
-                    st.x,
-                    view(st.lamI, _lamI_offset(m, k):(_lamI_offset(m, k) + d - 1)),
-                )
-            end
-        end
+        rstat = zeros(length(st.gf))
+        _slacked_stationarity!(rstat, m, st)
         dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
         # the projected test uses the true objective gradient: the explicit
         # multipliers in rstat and the barrier terms must not be
@@ -1399,8 +1443,9 @@ function _slacked_final_result(
         gf_true = zeros(m.n)
         _objective_gradient(m, st.x, gf_true)
         dual_proj = _projected_dual(m, st.x, gf_true)
-        if primal_inf <= max(1000 * opts.tol, 1e-4) &&
-            min(dual_inf, dual_proj) <= max(100 * opts.tol, 1e-4)
+        scale = max(1.0, isempty(st.gf) ? 0.0 : maximum(abs, st.gf))
+        if primal_inf <= max(100 * opts.tol, 1e-6) &&
+            max(dual_inf, dual_proj) <= max(100 * opts.tol * scale, 1e-6)
             status = :converged
         end
     end
@@ -1431,6 +1476,7 @@ mutable struct SlackedKKTOp
     δc::Float64
     σx::Vector{Float64}
     precond::Vector{Float64}
+    Jsl::Any # cached slacked Jacobian [slacked I; equality E] (JuMP models)
 end
 
 function SlackedKKTOp(
@@ -1445,7 +1491,8 @@ function SlackedKKTOp(
     @inbounds for i in 1:mI
         d[n + mE + i] += st.s[i]^2 / st.mu
     end
-    return SlackedKKTOp(m, st, opts, δw, δc, σx, d)
+    Jsl = m.jump === nothing ? nothing : _jump_slacked_jacobian(m, st.x)
+    return SlackedKKTOp(m, st, opts, δw, δc, σx, d, Jsl)
 end
 
 Base.size(op::SlackedKKTOp) = (op.st.n + op.st.mE + op.st.mI, op.st.n + op.st.mE + op.st.mI)
@@ -1477,12 +1524,13 @@ function LinearAlgebra.mul!(y, op::SlackedKKTOp, u)
     @inbounds for i in 1:n
         yx[i] += (op.σx[i] + op.δw) * dx[i]
     end
-    # (1,2): J' dλ (eq rows + slacked ineq rows)
-    offset = 1
+    # (1,2): J' dλ (dλ layout is [equality rows; slacked ineq rows])
     if m.jump !== nothing
-        Jsl = _jump_slacked_jacobian(m, st.x)
-        mul!(yx, Jsl', dλ, 1.0, 1.0)
+        Jsl = op.Jsl::Matrix{Float64} # rows [slacked I; equality E]
+        mul!(yx, view(Jsl, (mI + 1):(mI + mE), :)', view(dλ, 1:mE), 1.0, 1.0)
+        mul!(yx, view(Jsl, 1:mI, :)', view(dλ, (mE + 1):(mE + mI)), 1.0, 1.0)
     else
+        offset = 1
         for (k, c) in enumerate(m.nleqs)
             d = getdim(c)
             jtprod!(yx, c, st.x, view(dλ, offset:(offset + d - 1)))
@@ -1498,19 +1546,19 @@ function LinearAlgebra.mul!(y, op::SlackedKKTOp, u)
             jtprod!(yx, c, st.x, view(dλ, offset:(offset + d - 1)))
             offset += d
         end
-    end
-    if m.linAineq !== nothing && any(.!m.lin_ineq_barrier)
-        mask = m.lin_ineq_barrier
-        As = m.linAineq[.!mask, :]
-        mul!(yx, As', view(dλ, offset:(offset + size(As, 1) - 1)), 1.0, 1.0)
-        offset += size(As, 1)
+        if m.linAineq !== nothing && any(.!m.lin_ineq_barrier)
+            mask = m.lin_ineq_barrier
+            As = m.linAineq[.!mask, :]
+            mul!(yx, As', view(dλ, offset:(offset + size(As, 1) - 1)), 1.0, 1.0)
+        end
     end
     # (2,1): J dx
-    offset = 1
     if m.jump !== nothing
-        Jsl = _jump_slacked_jacobian(m, st.x)
-        mul!(yλ, Jsl, dx)
+        Jsl = op.Jsl::Matrix{Float64}
+        mul!(view(yλ, 1:mE), view(Jsl, (mI + 1):(mI + mE), :), dx)
+        mul!(view(yλ, (mE + 1):(mE + mI)), view(Jsl, 1:mI, :), dx)
     else
+        offset = 1
         for (k, c) in enumerate(m.nleqs)
             d = getdim(c)
             v = jacprod(c, st.x, dx)
@@ -1528,12 +1576,11 @@ function LinearAlgebra.mul!(y, op::SlackedKKTOp, u)
             yλ[offset:(offset + d - 1)] .= v
             offset += d
         end
-    end
-    if m.linAineq !== nothing && any(.!m.lin_ineq_barrier)
-        mask = m.lin_ineq_barrier
-        As = m.linAineq[.!mask, :]
-        mul!(view(yλ, offset:(offset + size(As, 1) - 1)), As, dx)
-        offset += size(As, 1)
+        if m.linAineq !== nothing && any(.!m.lin_ineq_barrier)
+            mask = m.lin_ineq_barrier
+            As = m.linAineq[.!mask, :]
+            mul!(view(yλ, offset:(offset + size(As, 1) - 1)), As, dx)
+        end
     end
     # (2,2)
     @inbounds for i in 1:(mE + mI)

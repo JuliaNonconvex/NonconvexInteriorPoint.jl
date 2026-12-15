@@ -90,15 +90,44 @@ function _solver_mode(m::IPMModel, opts::IPMOptions)
     return any(mode -> mode !== :dense, modes) ? :krylov : :direct
 end
 
+# Whether the evaluator-only sparse KKT path is safe for this model. The
+# sparse assembly currently handles only the shared JuMP evaluator rows (plus
+# linear equality rows/pins): native constraints, set constraints, relaxed
+# penalties, linear inequalities, and native objectives still need the dense
+# path.
+function _can_use_sparse_kkt(m::IPMModel, opts::IPMOptions; slacked::Bool=false)
+    m.jump === nothing && return false
+    m.jump_obj || return false
+    m.n_jump_ineq == m.jump.nineq || return false
+    m.n_jump_eq == m.jump.neq || return false
+    length(m.nleqs) == (m.n_jump_eq > 0 ? 1 : 0) || return false
+    length(m.nlineqs) == (m.n_jump_ineq > 0 ? 1 : 0) || return false
+    isempty(m.setcons) || return false
+    isempty(m.relaxed_eqs) || return false
+    isempty(m.relaxed_ineqs) || return false
+    m.linAineq === nothing || return false
+    return true
+end
+
 function _init_x!(x::Vector{Float64}, m::IPMModel, opts::IPMOptions)
     r = opts.bound_relax_factor
     @inbounds for i in 1:m.n
         m.fixed_bounds[i] && continue # pinned by an equality row, not a barrier
-        if isfinite(m.xl[i])
+        lo, hi = isfinite(m.xl[i]), isfinite(m.xu[i])
+        if lo && hi
+            width = m.xu[i] - m.xl[i]
+            dl = max(r * (1 + abs(m.xl[i])), r)
+            du = max(r * (1 + abs(m.xu[i])), r)
+            # keep the perturbation strictly inside narrow intervals instead
+            # of letting the two independent clamps cross
+            d = min(max(dl, du), 0.25 * width)
+            if x[i] < m.xl[i] + d || x[i] > m.xu[i] - d
+                x[i] = clamp(x[i], m.xl[i] + d, m.xu[i] - d)
+            end
+        elseif lo
             d = max(r * (1 + abs(m.xl[i])), r)
             x[i] = max(x[i], m.xl[i] + d)
-        end
-        if isfinite(m.xu[i])
+        elseif hi
             d = max(r * (1 + abs(m.xu[i])), r)
             x[i] = min(x[i], m.xu[i] - d)
         end
@@ -182,6 +211,27 @@ function _jteq_λ!(r::AbstractVector, m::IPMModel, x::AbstractVector, lamE::Abst
         offset += size(m.linAeq, 1)
     end
     return nothing
+end
+
+# Re-evaluate the primal-barrier state residuals at the current st.x.
+function _refresh_barrier_state!(
+    m::IPMModel, st::IPMState, opts::IPMOptions
+)
+    st.f = _aug_objective(m, st.x)
+    m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
+    barrier_gradient!(st.gf, m, st.x, st.mu, opts)
+    cE, cI = _slacks(m, st.x)
+    copyto!(st.cE, cE)
+    copyto!(st.cI, cI)
+    primal_inf = max(
+        isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
+        isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
+        _set_violation(m, st.x),
+    )
+    rstat = copy(st.gf)
+    _jteq_λ!(rstat, m, st.x, st.lamE)
+    dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
+    return dual_inf, primal_inf
 end
 
 # Set-constraint violation contribution to the feasibility measure.
@@ -354,7 +404,7 @@ function _newton_barrier_step!(
     # --- KKT solve ---
     fill_rhs!(st, m, st.gf)
     ok = if mode === :direct
-        if m.jump !== nothing && st.n + st.mE > 600
+        if _can_use_sparse_kkt(m, opts) && st.n + st.mE > 600
             solve_kkt_sparse!(st, m, opts) || solve_kkt_dense!(st, m, opts)
         else
             solve_kkt_dense!(st, m, opts)
@@ -442,7 +492,9 @@ function _newton_barrier_step!(
                 # leaves the Newton direction intact for the remaining
                 # backtracking trials
                 sol0 = copy(st.sol)
+                rhs0 = copy(st.rhs)
                 ok, αsoc = _barrier_soc!(m, st, opts, ν, φ0, dφ, α0, dx, dlam, xt, h_trial, cE_trial)
+                copyto!(st.rhs, rhs0)
                 if ok
                     α = αsoc
                     accepted = true
@@ -461,7 +513,10 @@ function _newton_barrier_step!(
     # instead of letting the barrier Hessian see a zero slack (Ipopt's
     # AdjustVariableBounds / Uno's relax_bounds_around)
     _relax_bounds_around!(m, st.x, st.mu)
-    return (:ok, dual_inf, primal_inf)
+    # return residuals at the accepted point (the old point's residuals were
+    # used to compute the step and must not drive convergence/μ decisions)
+    dual_new, primal_new = _refresh_barrier_state!(m, st, opts)
+    return (:ok, dual_new, primal_new)
 end
 
 # Second-order correction for the barrier path (the Uno SOC structure, as in
@@ -495,8 +550,9 @@ function _barrier_soc!(
         # the SOC RHS directly. NOTE: solve_kkt_dense! must NOT be used here
         # — it re-assembles the RHS from the state and would discard the SOC
         # right-hand side.
-        ok = if m.jump !== nothing && n + mE > 600
-            solve_kkt_sparse!(st, m, opts) || _scaled_eigen_kkt_solve!(st, n)
+        ok = if _can_use_sparse_kkt(m, opts) && n + mE > 600
+            solve_kkt_sparse!(st, m, opts) ||
+                solve_kkt_dense!(st, m, opts; keep_rhs=true)
         else
             _scaled_eigen_kkt_solve!(st, n)
         end
@@ -730,7 +786,10 @@ mutable struct ViolationHessianOp
     x::Vector{Float64}
     δ::Float64
     n::Int
+    w::Float64
 end
+ViolationHessianOp(f, x::Vector{Float64}, δ::Float64, n::Int) =
+    ViolationHessianOp(f, x, δ, n, 0.0)
 Base.size(op::ViolationHessianOp) = (op.n, op.n)
 Base.size(op::ViolationHessianOp, d::Int) = size(op)[d]
 Base.eltype(::ViolationHessianOp) = Float64
@@ -739,7 +798,7 @@ function LinearAlgebra.mul!(y, op::ViolationHessianOp, u)
     if op.f isa IPMModel
         # JuMP-converted model: the violation Hessian product comes from the
         # evaluator (the closure over the evaluator cannot be AD-traced)
-        _jump_violation_hessprod!(y, op.f, op.x, u)
+        _jump_violation_hessprod!(y, op.f, op.x, u; w=op.w)
     else
         hvp!(y, op.f, op.x, u)
     end
@@ -825,7 +884,7 @@ function _feasibility_stage!(m::IPMModel, x::Vector{Float64}, opts::IPMOptions)
             # loop must not fall back to the closure operator for them.
             for _ in 1:7
                 op = if m.jump !== nothing
-                    ViolationHessianOp(m, x, δ, m.n)
+                    ViolationHessianOp(m, x, δ, m.n, wstage)
                 else
                     ViolationHessianOp(f!, x, δ, m.n)
                 end
@@ -1044,18 +1103,17 @@ end
 function _full_jacobian(m::IPMModel, x::AbstractVector)
     nji, nje = m.jump === nothing ? (0, 0) : (m.n_jump_ineq, m.n_jump_eq)
     rows = Matrix{Float64}[]
-    if nji + nje > 0
-        Jj = Matrix(NonconvexCore.jump_jacobian(m.jump, x))
-        nji > 0 && push!(rows, Jj[1:m.jump.nineq, :])
+    Jj = (nji + nje > 0) ? Matrix(NonconvexCore.jump_jacobian(m.jump, x)) : nothing
+    if Jj !== nothing && nji > 0
+        push!(rows, Jj[1:m.jump.nineq, :])
     end
     for c in m.nlineqs[(nji > 0 ? 2 : 1):end]
         _, J = value_jacobian(c, x)
         push!(rows, Matrix(J))
     end
     m.linAineq !== nothing && push!(rows, Matrix(m.linAineq))
-    if nji + nje > 0
-        Jj = Matrix(NonconvexCore.jump_jacobian(m.jump, x))
-        nje > 0 && push!(rows, Jj[(m.jump.nineq + 1):end, :])
+    if Jj !== nothing && nje > 0
+        push!(rows, Jj[(m.jump.nineq + 1):end, :])
     end
     for c in m.nleqs[(nje > 0 ? 2 : 1):end]
         _, J = value_jacobian(c, x)
@@ -1081,8 +1139,15 @@ function _projected_dual(m::IPMModel, x::AbstractVector, r::AbstractVector)
     bndrows = Int[]
     for i in 1:m.n
         m.fixed_bounds[i] && continue
-        if (isfinite(m.xl[i]) && x[i] - m.xl[i] <= 1e-8) ||
-            (isfinite(m.xu[i]) && m.xu[i] - x[i] <= 1e-8)
+        # lower bound: violation xl_i - x_i <= 0 has Jacobian -e_i
+        if isfinite(m.xl[i]) && x[i] - m.xl[i] <= 1e-8
+            row = zeros(1, m.n)
+            row[1, i] = -1.0
+            push!(rows, row)
+            push!(bndrows, i)
+        end
+        # upper bound: violation x_i - xu_i <= 0 has Jacobian +e_i
+        if isfinite(m.xu[i]) && m.xu[i] - x[i] <= 1e-8
             row = zeros(1, m.n)
             row[1, i] = 1.0
             push!(rows, row)

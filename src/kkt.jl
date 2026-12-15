@@ -535,13 +535,13 @@ function _eq_lagrangian_closure(m::IPMModel, lamE::AbstractVector)
     end
 end
 
-# Dense Hessian of the equality-multiplier Lagrangian (JuMP and native parts).
-function _eq_lagrangian_hessian!(W::AbstractMatrix, m::IPMModel, x::AbstractVector, lamE::AbstractVector)
-    fill!(W, 0.0)
+# Accumulate the equality-multiplier Lagrangian Hessian (JuMP and native
+# parts) into W.
+function _add_eq_lagrangian_hessian!(W::AbstractMatrix, m::IPMModel, x::AbstractVector, lamE::AbstractVector)
     if m.jump !== nothing && m.jump.neq > 0
         jm = m.jump
         w = zeros(jm.nineq + jm.neq)
-        @inbounds for i in 1:jm.neq
+        @inbounds for i in 1:min(jm.neq, length(lamE))
             w[jm.nineq + i] = lamE[i]
         end
         hvals = zeros(length(jm.hess_rows))
@@ -555,6 +555,12 @@ function _eq_lagrangian_hessian!(W::AbstractMatrix, m::IPMModel, x::AbstractVect
     cl = _eq_lagrangian_closure(m, lamE)
     cl === nothing || (W .+= value_hessian(cl, x))
     return W
+end
+
+# Dense Hessian of the equality-multiplier Lagrangian (JuMP and native parts).
+function _eq_lagrangian_hessian!(W::AbstractMatrix, m::IPMModel, x::AbstractVector, lamE::AbstractVector)
+    fill!(W, 0.0)
+    return _add_eq_lagrangian_hessian!(W, m, x, lamE)
 end
 
 # Matrix-free product of the equality-multiplier Lagrangian Hessian with dx.
@@ -595,7 +601,16 @@ function assemble_kkt_dense!(
             zeros(n, n)
         end
     end
-    H .+= _eq_lagrangian_hessian!(zeros(n, n), m, st.x, st.lamE)
+    if m.jump !== nothing
+        for (k, (c, set, mode)) in enumerate(m.setcons)
+            Hh = similar(H)
+            sd_barrier_hess_x!(
+                Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)), opts.barrier.sd_type, opts
+            )
+            H .+= st.mu .* Hh
+        end
+    end
+    _add_eq_lagrangian_hessian!(H, m, st.x, st.lamE)
     K11 = view(st.K, 1:n, 1:n)
     copyto!(K11, H)
     @inbounds for i in 1:n
@@ -743,15 +758,15 @@ function _scaled_eigen_kkt_solve!(st, n::Int)
             end
         end
     end
-    # degenerate fallback: eigen decomposition of the scaled system with
-    # the minimum-norm truncation on the noise-floor components
+    # degenerate fallback: eigen decomposition of the scaled system; reject
+    # inertia failures or near-zero eigenvalues rather than truncating
     E = eigen(Symmetric(Ks))
     npos = count(>(0.0), E.values)
     nzero = count(v -> abs(v) < 1e-14, E.values)
     (npos == n && nzero == 0) || return false
     y = E.vectors' * (st.rhs ./ s)
     @inbounds for i in eachindex(y)
-        y[i] = abs(E.values[i]) < 1e-14 ? 0.0 : y[i] / E.values[i]
+        y[i] /= E.values[i]
     end
     st.sol .= (E.vectors * y) ./ s
     return true
@@ -859,6 +874,10 @@ function _fill_kkt_sparse!(
     r1_w = zeros(jm.nineq + jm.neq)
     gvals = zeros(jm.nineq + jm.neq)
     _jump_barrier_weights!(mu_w, r1_w, gvals, m, st.x, st.mu, opts)
+    # equality-constraint curvature: the equality row weights are lamE
+    @inbounds for i in 1:min(jm.neq, length(st.lamE))
+        mu_w[jm.nineq + i] += st.lamE[i]
+    end
     hvals = zeros(length(jm.hess_rows))
     NonconvexCore.jump_hessian_lagrangian!(jm, hvals, st.x, m.jump_obj ? 1.0 : 0.0, mu_w)
     @inbounds for k in eachindex(jm.hess_rows)
@@ -927,6 +946,9 @@ function assemble_kkt_sparse!(
     r1_w = zeros(jm.nineq + jm.neq)
     gvals = zeros(jm.nineq + jm.neq)
     _jump_barrier_weights!(mu_w, r1_w, gvals, m, st.x, st.mu, opts)
+    @inbounds for i in 1:min(jm.neq, length(st.lamE))
+        mu_w[jm.nineq + i] += st.lamE[i]
+    end
     hvals = zeros(length(jm.hess_rows))
     NonconvexCore.jump_hessian_lagrangian!(jm, hvals, st.x, m.jump_obj ? 1.0 : 0.0, mu_w)
     # (1,1) entries: the sparse barrier Hessian + the sparse rank-one terms
@@ -1096,10 +1118,15 @@ function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Fl
             npos = count(>(1e-12 * dmax), D)
             nneg = count(<(-1e-12 * dmax), D)
             if npos == n && npos + nneg == size(K, 1)
-                sols = zeros(st.n + st.mE)
-                _ldl_truncated_solve!(sols, F, copy(st.rhs) ./ s, 1e-14)
-                st.sol .= sols ./ s
-                return true
+                # pivot-range check: reject near-singular factorizations and
+                # escalate the regularization instead of truncating into noise
+                dmin = minimum(abs, D)
+                if dmin > 1e-10 * dmax
+                    sols = zeros(st.n + st.mE)
+                    _ldl_truncated_solve!(sols, F, copy(st.rhs) ./ s, 1e-14)
+                    st.sol .= sols ./ s
+                    return true
+                end
             end
         end
         δc *= 10.0
@@ -1108,7 +1135,9 @@ function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Fl
     return false
 end
 
-function solve_kkt_dense!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8)
+function solve_kkt_dense!(
+    st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8, keep_rhs::Bool=false
+)
     n = st.n
     δc = δc0
     # δw escalates together with δc: structural null directions in the
@@ -1116,8 +1145,10 @@ function solve_kkt_dense!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Flo
     # can only be regularized by δw, so a δc-only trial loop would reject
     # the same inertia on every trial and burn an assembly per retry
     δw = 1e-10
+    rhs0 = keep_rhs ? copy(st.rhs) : nothing
     for trial in 1:14
         assemble_kkt_dense!(st, m, opts, δw, δc)
+        rhs0 === nothing || copyto!(st.rhs, rhs0)
         _scaled_eigen_kkt_solve!(st, n) && return true
         δc *= 10.0
         δw = max(δw * 100.0, 1e-4)
@@ -1146,6 +1177,8 @@ mutable struct KKTLinearOp
     δw::Float64
     δc::Float64
     precond::Vector{Float64}
+    Jfull::Any # cached evaluator Jacobian (JuMP models)
+    Jeq::Any    # cached equality Jacobian (JuMP models)
 end
 
 function KKTLinearOp(m::IPMModel, st::IPMState, opts::IPMOptions, δw::Float64, δc::Float64)
@@ -1154,7 +1187,9 @@ function KKTLinearOp(m::IPMModel, st::IPMState, opts::IPMOptions, δw::Float64, 
     for i in 1:n
         d[i] = max(δw, 1.0)
     end
-    return KKTLinearOp(m, st, opts, δw, δc, d)
+    Jfull = m.jump === nothing ? nothing : Matrix(NonconvexCore.jump_jacobian(m.jump, st.x))
+    Jeq = m.jump === nothing ? nothing : _jump_eq_jacobian(m, st.x)
+    return KKTLinearOp(m, st, opts, δw, δc, d, Jfull, Jeq)
 end
 
 Base.size(op::KKTLinearOp) = (op.st.n + op.st.mE, op.st.n + op.st.mE)
@@ -1174,7 +1209,7 @@ function LinearAlgebra.mul!(y, op::KKTLinearOp, u)
     # the set barriers through the analytic oracle Hessian products (their
     # matrix-free/trace-estimated values are not AD-differentiable)
     if m.jump !== nothing
-        _jump_barrier_hessprod!(yx, m, st.x, dx, st.mu, op.opts)
+        _jump_barrier_hessprod!(yx, m, st.x, dx, st.mu, op.opts; J=op.Jfull)
     else
         hvp!(yx, z -> _scalar_barrier_objective(m, z, st.mu, op.opts), st.x, dx)
     end
@@ -1191,7 +1226,7 @@ function LinearAlgebra.mul!(y, op::KKTLinearOp, u)
     # (1,2): J_E' dλ
     offset = 1
     if m.jump !== nothing
-        Jeq = _jump_eq_jacobian(m, st.x)
+        Jeq = op.Jeq::Matrix{Float64}
         mul!(yx, Jeq', dλ, 1.0, 1.0)
     else
         for (k, c) in enumerate(m.nleqs)
@@ -1207,7 +1242,7 @@ function LinearAlgebra.mul!(y, op::KKTLinearOp, u)
     # (2,1): J_E dx
     offset = 1
     if m.jump !== nothing
-        Jeq = _jump_eq_jacobian(m, st.x)
+        Jeq = op.Jeq::Matrix{Float64}
         mul!(yλ, Jeq, dx)
     else
         for (k, c) in enumerate(m.nleqs)
@@ -1303,7 +1338,16 @@ function solve_kkt_krylov!(st::IPMState, m::IPMModel, opts::IPMOptions)
                     zeros(st.n, st.n)
                 end
             end
-            H .+= _eq_lagrangian_hessian!(zeros(st.n, st.n), m, st.x, st.lamE)
+            if m.jump !== nothing
+                for (k, (c, set, mode)) in enumerate(m.setcons)
+                    Hh = similar(H)
+                    sd_barrier_hess_x!(
+                        Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)), opts.barrier.sd_type, opts
+                    )
+                    H .+= st.mu .* Hh
+                end
+            end
+            _add_eq_lagrangian_hessian!(H, m, st.x, st.lamE)
             @inbounds for i in 1:st.n
                 H[i, i] += δw
             end

@@ -119,11 +119,12 @@ _flags(c) = hasfield(typeof(c), :flags) ? c.flags : Set{Symbol}()
 # Per-constraint evaluation mode selected through the labels.
 function _mode(flags::Set{Symbol}, opts::IPMOptions)
     sel = opts.evaluation
-    if sel.trace_all || !isempty(intersect(flags, sel.trace))
-        return :trace
-    elseif sel.matrixfree_all || !isempty(intersect(flags, sel.matrixfree))
-        return :matrixfree
-    end
+    # explicit per-constraint labels dominate the *_all defaults; when both
+    # explicit labels are present trace wins over matrixfree
+    !isempty(intersect(flags, sel.trace)) && return :trace
+    !isempty(intersect(flags, sel.matrixfree)) && return :matrixfree
+    sel.trace_all && return :trace
+    sel.matrixfree_all && return :matrixfree
     return :dense
 end
 
@@ -146,10 +147,19 @@ function _convert_linear_set(c::FunctionInSet)
     (A, b) = _linear_parts(f)
     A === nothing && return nothing
     set = c.set
+    # A PSD component cannot be converted into a linear block: fall back to
+    # the generic conversion (which keeps it as a barrier set constraint).
+    _linear_set_supported(set) || return nothing
     out = Tuple{Symbol,Any,Any}[]
     _linear_set_rows!(out, A, b, set)
     return out
 end
+
+_linear_set_supported(::PSDCone) = false
+function _linear_set_supported(set::SetProduct)
+    return all(_linear_set_supported, components(set))
+end
+_linear_set_supported(::AbstractSet) = true
 
 function _linear_set_rows!(out, A, b, set::LessThan)
     return push!(out, (:ineq, A, _vec_b(set.upper, size(A, 1)) .- b))
@@ -253,15 +263,29 @@ function _convert_set_rec!(out, c, f, set::PSDCone)
     return push!(out, (:set, f, set))
 end
 function _convert_set_rec!(out, c, f, set::SetProduct)
-    comps = components(set)
+    comps = collect(components(set))
+    # Tuple outputs carry each component separately; flat vector/matrix
+    # outputs concatenate the components (each occupying _set_rows(s) rows).
+    offset = 1
     for (j, s) in enumerate(comps)
-        fj = x -> _component_value(f(x), j)
+        d = _set_rows(s)
+        rows = offset:(offset + d - 1)
+        fj = let rows = rows, j = j
+            x -> _component_value(f(x), j, rows)
+        end
         _convert_set_rec!(out, c, fj, s)
+        offset += d
     end
 end
-# The j-th component of a product-set value (tuple or per-component vector).
-_component_value(v::Tuple, j) = v[j]
-_component_value(v::AbstractVector, j) = v[j]
+# The j-th component of a product-set value (tuple carries components
+# separately; flat vectors/matrices are sliced by the component rows).
+_component_value(v::Tuple, j, rows) = v[j]
+function _component_value(v::AbstractVector, j, rows)
+    return v[rows]
+end
+function _component_value(v::AbstractMatrix, j, rows)
+    return vec(v)[rows]
+end
 function _convert_set_rec!(out, c, f, set)
     return throw(ArgumentError("set $set of $(typeof(set)) is not supported by IPMAlg"))
 end

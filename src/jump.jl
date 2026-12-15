@@ -325,7 +325,8 @@ function _jump_barrier_hessprod!(
     x::AbstractVector,
     dx::AbstractVector,
     mu::Float64,
-    opts::IPMOptions,
+    opts::IPMOptions;
+    J=nothing,
 )
     jm = m.jump
     sel = opts.barrier
@@ -343,7 +344,7 @@ function _jump_barrier_hessprod!(
         y[i] += hvals[k] * dx[j]
         i == j || (y[j] += hvals[k] * dx[i])
     end
-    J = Matrix(NonconvexCore.jump_jacobian(jm, x))
+    J === nothing && (J = Matrix(NonconvexCore.jump_jacobian(jm, x)))
     cdx = J * dx
     @inbounds for i in 1:nineq
         r1_w[i] == 0.0 && continue
@@ -445,13 +446,20 @@ function _jump_slacked_lagrangian_hessprod!(
     jm = m.jump
     hvals = zeros(length(jm.hess_rows))
     NonconvexCore.jump_hessian_lagrangian!(
-        jm, hvals, x, 1.0, _jump_slacked_weights(m, lamE, lamI)
+        jm, hvals, x, m.jump_obj ? 1.0 : 0.0, _jump_slacked_weights(m, lamE, lamI)
     )
     fill!(y, 0.0)
     @inbounds for k in eachindex(jm.hess_rows)
         i, j = jm.hess_rows[k], jm.hess_cols[k]
         y[i] += hvals[k] * dx[j]
         i == j || (y[j] += hvals[k] * dx[i])
+    end
+    if _has_native_slacked_lagrangian(m)
+        ncl = z -> _native_slacked_lagrangian_value(m, z, lamE, lamI)
+        try
+            y .+= hvp(ncl, x, dx)
+        catch
+        end
     end
     return y
 end
@@ -557,8 +565,8 @@ function _jump_stage_gradient!(
 )
     _jump_violation_gradient!(g, m, x)
     if w != 0.0 && m.obj !== nothing
-        gobj = similar(g)
-        NonconvexCore.jump_objective_gradient!(m.jump, gobj, x)
+        gobj = zeros(length(g))
+        _objective_gradient(m, x, gobj)
         g .+= w .* gobj
     end
     return g
@@ -585,6 +593,11 @@ function _jump_violation_gradient!(g::AbstractVector, m::IPMModel, x::AbstractVe
     if m.linAeq !== nothing # fixed-variable pins
         mul!(g, m.linAeq', m.linAeq * x .- m.linbeq, 1.0, 1.0)
     end
+    if m.linAineq !== nothing
+        v = m.linAineq * x .- m.linbineq
+        wlin = max.(v .+ ε, 0.0)
+        mul!(g, m.linAineq', wlin, 1.0, 1.0)
+    end
     # native constraint rows (mixed models)
     nji, nje = m.n_jump_ineq, m.n_jump_eq
     for (k, c) in enumerate(m.nlineqs)
@@ -606,6 +619,55 @@ function _jump_violation_gradient!(g::AbstractVector, m::IPMModel, x::AbstractVe
         end
     end
     return g
+end
+
+# Hessian contribution of the objective part not represented by the JuMP
+# evaluator: the native objective (when the objective is not JuMP-backed) or
+# the relaxed-constraint penalties (when it is).
+function _stage_objective_extra_hessian!(H::AbstractMatrix, m::IPMModel, x::AbstractVector, w::Float64)
+    w == 0.0 && return H
+    if m.jump_obj
+        (isempty(m.relaxed_eqs) && isempty(m.relaxed_ineqs)) && return H
+        ncl = z -> begin
+            φ = 0.0
+            for c in m.relaxed_eqs
+                v = c(z)
+                φ += (m.rho / 2) * sum(abs2, v)
+            end
+            for c in m.relaxed_ineqs
+                v = c(z)
+                φ += (m.rho / 2) * sum(abs2, max.(v, 0.0))
+            end
+            φ
+        end
+    else
+        m.obj === nothing && return H
+        ncl = z -> _aug_objective(m, z)
+    end
+    try
+        H .+= w .* value_hessian(ncl, x)
+    catch
+    end
+    return H
+end
+
+function _stage_objective_extra_hessian_sparse_entries!(
+    entries::Dict{Tuple{Int,Int},Float64}, m::IPMModel, x::AbstractVector, w::Float64
+)
+    w == 0.0 && return entries
+    if m.jump_obj
+        (isempty(m.relaxed_eqs) && isempty(m.relaxed_ineqs)) && return entries
+    else
+        m.obj === nothing && return entries
+    end
+    H = zeros(m.n, m.n)
+    _stage_objective_extra_hessian!(H, m, x, w)
+    for a in 1:m.n, b in 1:m.n
+        val = H[a, b]
+        val == 0.0 && continue
+        entries[(a, b)] = get(entries, (a, b), 0.0) + val
+    end
+    return entries
 end
 
 # Sparse Hessian of the feasibility-stage violation objective for a
@@ -633,7 +695,7 @@ function _jump_violation_hessian_sparse!(m::IPMModel, x::AbstractVector, w::Floa
         active[i] = true
     end
     hvals = zeros(length(jm.hess_rows))
-    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, w, mu_w)
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, m.jump_obj ? w : 0.0, mu_w)
     entries = Dict{Tuple{Int,Int},Float64}()
     @inbounds for k in eachindex(jm.hess_rows)
         a, b = jm.hess_rows[k], jm.hess_cols[k]
@@ -655,14 +717,52 @@ function _jump_violation_hessian_sparse!(m::IPMModel, x::AbstractVector, w::Floa
         end
     end
     if m.linAeq !== nothing
-        A = Matrix(m.linAeq)
-        for r in 1:size(A, 1), a in 1:n, b in 1:n
-            A[r, a] != 0 &&
-                A[r, b] != 0 &&
-                (entries[(a, b)] = get(entries, (a, b), 0.0) + A[r, a] * A[r, b])
+        A = m.linAeq
+        Jt = SparseMatrixCSC(A')
+        for i in 1:size(A, 1)
+            rng = nzrange(Jt, i)
+            for ia in rng
+                a = Jt.rowval[ia]
+                va = Jt.nzval[ia]
+                for ib in rng
+                    b = Jt.rowval[ib]
+                    entries[(a, b)] = get(entries, (a, b), 0.0) + va * Jt.nzval[ib]
+                end
+            end
         end
     end
+    if m.linAineq !== nothing
+        v = m.linAineq * x .- m.linbineq
+        A = m.linAineq
+        Jt = SparseMatrixCSC(A')
+        for i in eachindex(v)
+            v[i] + ε > 0 || continue
+            rng = nzrange(Jt, i)
+            for ia in rng
+                a = Jt.rowval[ia]
+                va = Jt.nzval[ia]
+                for ib in rng
+                    b = Jt.rowval[ib]
+                    entries[(a, b)] = get(entries, (a, b), 0.0) + va * Jt.nzval[ib]
+                end
+            end
+        end
+    end
+    if _has_native_violation_part(m)
+        Hn = zeros(n, n)
+        ncl = z -> _native_violation_part(m, z)
+        try
+            Hn .+= value_hessian(ncl, x)
+        catch
+        end
+        for a in 1:n, b in 1:n
+            Hn[a, b] == 0.0 && continue
+            entries[(a, b)] = get(entries, (a, b), 0.0) + Hn[a, b]
+        end
+    end
+    _stage_objective_extra_hessian_sparse_entries!(entries, m, x, w)
     @inbounds for i in 1:n
+        m.fixed_bounds[i] && continue
         if (isfinite(m.xl[i]) && x[i] < m.xl[i] + ε) ||
             (isfinite(m.xu[i]) && x[i] > m.xu[i] - ε)
             entries[(i, i)] = get(entries, (i, i), 0.0) + 1.0
@@ -706,7 +806,8 @@ function _jump_violation_hessian!(
         active[i] = true
     end
     hvals = zeros(length(jm.hess_rows))
-    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, w, mu_w)
+    obj_factor = m.jump_obj ? w : 0.0
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, obj_factor, mu_w)
     fill!(H, 0.0)
     @inbounds for k in eachindex(jm.hess_rows)
         i, j = jm.hess_rows[k], jm.hess_cols[k]
@@ -724,6 +825,31 @@ function _jump_violation_hessian!(
         A = Matrix(m.linAeq)
         mul!(H, A', A, 1.0, 1.0)
     end
+    if m.linAineq !== nothing
+        v = m.linAineq * x .- m.linbineq
+        A = m.linAineq
+        Jt = SparseMatrixCSC(A')
+        @inbounds for i in eachindex(v)
+            v[i] + ε > 0 || continue
+            rng = nzrange(Jt, i)
+            for ia in rng
+                a = Jt.rowval[ia]
+                va = Jt.nzval[ia]
+                for ib in rng
+                    b = Jt.rowval[ib]
+                    H[a, b] += va * Jt.nzval[ib]
+                end
+            end
+        end
+    end
+    if _has_native_violation_part(m)
+        ncl = z -> _native_violation_part(m, z)
+        try
+            H .+= value_hessian(ncl, x)
+        catch
+        end
+    end
+    _stage_objective_extra_hessian!(H, m, x, w)
     @inbounds for i in 1:n
         m.fixed_bounds[i] && continue
         isfinite(m.xl[i]) && x[i] < m.xl[i] + ε && (H[i, i] += 1.0)
@@ -737,7 +863,8 @@ end
 # μᵢ = the active violation weights) plus the rank-one terms of the active
 # rows and the bound-violation diagonals.
 function _jump_violation_hessprod!(
-    y::AbstractVector, m::IPMModel, x::AbstractVector, dx::AbstractVector
+    y::AbstractVector, m::IPMModel, x::AbstractVector, dx::AbstractVector;
+    w::Float64=0.0,
 )
     jm = m.jump
     ε = 1e-2
@@ -758,7 +885,7 @@ function _jump_violation_hessprod!(
         active[i] = true
     end
     hvals = zeros(length(jm.hess_rows))
-    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, 0.0, mu_w)
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, m.jump_obj ? w : 0.0, mu_w)
     fill!(y, 0.0)
     @inbounds for k in eachindex(jm.hess_rows)
         i, j = jm.hess_rows[k], jm.hess_cols[k]
@@ -776,6 +903,11 @@ function _jump_violation_hessprod!(
     if m.linAeq !== nothing # fixed-variable pins
         mul!(y, m.linAeq', m.linAeq * dx, 1.0, 1.0)
     end
+    if m.linAineq !== nothing
+        v = m.linAineq * x .- m.linbineq
+        active_lin = Float64.(v .+ ε .> 0)
+        y .+= m.linAineq' * (active_lin .* (m.linAineq * dx))
+    end
     # native constraint rows (mixed models): AD through a closure covering
     # the native part of the violation objective
     nji, nje = m.n_jump_ineq, m.n_jump_eq
@@ -786,6 +918,11 @@ function _jump_violation_hessprod!(
             mul!(y, Hn, dx, 1.0, 1.0)
         catch
         end
+    end
+    if w != 0.0
+        Hw = zeros(length(y), length(y))
+        _stage_objective_extra_hessian!(Hw, m, x, w)
+        y .+= Hw * dx
     end
     @inbounds for i in 1:n
         m.fixed_bounds[i] && continue

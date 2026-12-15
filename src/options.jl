@@ -109,6 +109,8 @@ Options for [`IPMAlg`](@ref), constructed with keyword arguments
 - `inner::Union{Nothing,NonconvexCore.AbstractOptimizer} = nothing`: an
   optional inner optimizer used to solve each barrier subproblem (any
   NonconvexCore optimizer); `nothing` uses the built-in Newton solver.
+  The inner-optimizer loop applies to the primal-barrier path; the slacked
+  path uses its built-in slacked Newton solver.
 - `inner_options = nothing`: options for the inner optimizer.
 - `inner_max_iter::Int = 50`: maximum Newton iterations per barrier
   subproblem for the built-in inner solver.
@@ -138,11 +140,13 @@ Options for [`IPMAlg`](@ref), constructed with keyword arguments
 - `tau::Real = 0.995`: fraction-to-the-boundary parameter.
 - `line_search::Symbol = :merit`: `:merit` (exact-penalty backtracking) or
   `:filter` (Wächter–Biegler filter acceptance with feasibility
-  restoration).
+  restoration). The filter is currently used by the primal-barrier path;
+  the slacked path always runs the exact-penalty backtracking search.
 - `filter_gamma::Real = 1e-5`: the filter margin parameter (both the
   θ- and the f-switching margins).
-- `s_min::Real = 1e-8`: minimum slack/bound distance kept by
-  fraction-to-the-boundary.
+- `s_min::Real = 1e-8`: absolute floor used when clamping slacked
+  inequality slacks after a step (bound distances are protected by the
+  fraction-to-the-boundary `tau` and the outward bound relaxation).
 - `max_time::Real = Inf`: time limit in seconds.
 - `feasibility_max_iter::Int = 200`: maximum regularized-Newton iterations
   of the pre-barrier feasibility stage, which runs when the initial point
