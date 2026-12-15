@@ -100,15 +100,15 @@ function _jump_barrier_gradient!(
     if m.jump_obj
         gobj = similar(g)
         NonconvexCore.jump_objective_gradient!(jm, gobj, x)
-        copyto!(g, gobj)
+        copyto!(g, m.obj_scale .* gobj)
         # the evaluator objective excludes the relaxed-constraint penalties
         for c in m.relaxed_eqs
             v = c(x)
-            jtprod!(g, c, x, m.rho .* v)
+            jtprod!(g, c, x, m.obj_scale .* m.rho .* v)
         end
         for c in m.relaxed_ineqs
             v = c(x)
-            jtprod!(g, c, x, m.rho .* max.(v, 0.0))
+            jtprod!(g, c, x, m.obj_scale .* m.rho .* max.(v, 0.0))
         end
     else
         _, go = value_gradient(_aug_obj_closure(m), x)
@@ -204,11 +204,11 @@ function _native_barrier_part(
     if m.jump_obj
         for c in m.relaxed_eqs
             v = c(x)
-            φ += (m.rho / 2) * sum(abs2, v)
+            φ += m.obj_scale * (m.rho / 2) * sum(abs2, v)
         end
         for c in m.relaxed_ineqs
             v = c(x)
-            φ += (m.rho / 2) * sum(abs2, max.(v, 0.0))
+            φ += m.obj_scale * (m.rho / 2) * sum(abs2, max.(v, 0.0))
         end
     else
         f = _aug_objective(m, x)
@@ -281,7 +281,7 @@ function _jump_barrier_hessian!(
     gvals = zeros(nineq + neq)
     _jump_barrier_weights!(mu_w, r1_w, gvals, m, x, mu, opts)
     hvals = zeros(length(jm.hess_rows))
-    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, m.jump_obj ? 1.0 : 0.0, mu_w)
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, m.jump_obj ? m.obj_scale : 0.0, mu_w)
     fill!(H, 0.0)
     @inbounds for k in eachindex(jm.hess_rows)
         i, j = jm.hess_rows[k], jm.hess_cols[k]
@@ -337,7 +337,7 @@ function _jump_barrier_hessprod!(
     gvals = zeros(nineq + neq)
     _jump_barrier_weights!(mu_w, r1_w, gvals, m, x, mu, opts)
     hvals = zeros(length(jm.hess_rows))
-    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, m.jump_obj ? 1.0 : 0.0, mu_w)
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, m.jump_obj ? m.obj_scale : 0.0, mu_w)
     fill!(y, 0.0)
     @inbounds for k in eachindex(jm.hess_rows)
         i, j = jm.hess_rows[k], jm.hess_cols[k]
@@ -388,16 +388,20 @@ function _jump_slacked_weights(m::IPMModel, lamE::AbstractVector, lamI::Abstract
     nji = m.n_jump_ineq
     w = zeros(jm.nineq + jm.neq)
     rowsbar = ineq_barrier_rows(m)
-    # the slacked jump rows carry the first λI entries (the row order puts
-    # the jump block first)
+    mE_ = NonconvexInteriorPoint.mE(m)
+    sc = m.con_scale
+    # the slacked jump rows carry the first λI entries; the evaluator
+    # constraint-Hessian weights carry the row constraint scale
     k = 1
     for i in 1:jm.nineq
         rowsbar[i] && continue
-        w[i] = lamI[k]
+        sI = isempty(sc) ? 1.0 : sc[mE_ + k]
+        w[i] = lamI[k] * sI
         k += 1
     end
     for i in 1:jm.neq
-        w[jm.nineq + i] = lamE[i]
+        sE = isempty(sc) ? 1.0 : sc[i]
+        w[jm.nineq + i] = lamE[i] * sE
     end
     return w
 end
@@ -413,7 +417,7 @@ function _jump_slacked_lagrangian_hessian!(
     jm = m.jump
     hvals = zeros(length(jm.hess_rows))
     NonconvexCore.jump_hessian_lagrangian!(
-        jm, hvals, x, m.jump_obj ? 1.0 : 0.0, _jump_slacked_weights(m, lamE, lamI)
+        jm, hvals, x, m.jump_obj ? m.obj_scale : 0.0, _jump_slacked_weights(m, lamE, lamI)
     )
     fill!(H, 0.0)
     @inbounds for k in eachindex(jm.hess_rows)
@@ -446,7 +450,7 @@ function _jump_slacked_lagrangian_hessprod!(
     jm = m.jump
     hvals = zeros(length(jm.hess_rows))
     NonconvexCore.jump_hessian_lagrangian!(
-        jm, hvals, x, m.jump_obj ? 1.0 : 0.0, _jump_slacked_weights(m, lamE, lamI)
+        jm, hvals, x, m.jump_obj ? m.obj_scale : 0.0, _jump_slacked_weights(m, lamE, lamI)
     )
     fill!(y, 0.0)
     @inbounds for k in eachindex(jm.hess_rows)
@@ -502,7 +506,15 @@ function _jump_slacked_jacobian(m::IPMModel, x::AbstractVector)
         push!(parts, Matrix(m.linAeq))
     end
     isempty(parts) && return zeros(0, m.n)
-    return reduce(vcat, parts)
+    Jsl = reduce(vcat, parts)
+    if !isempty(m.con_scale)
+        mE_ = NonconvexInteriorPoint.mE(m)
+        mI_ = n_slacked_rows(m)
+        sc = m.con_scale
+        rowscale = vcat(sc[(mE_ + 1):(mE_ + mI_)], sc[1:mE_])
+        Jsl = Diagonal(rowscale) * Jsl
+    end
+    return Jsl
 end
 
 # The equality rows of the shared evaluator's Jacobian (JuMP-converted
@@ -634,11 +646,11 @@ function _stage_objective_extra_hessian!(H::AbstractMatrix, m::IPMModel, x::Abst
             φ = 0.0
             for c in m.relaxed_eqs
                 v = c(z)
-                φ += (m.rho / 2) * sum(abs2, v)
+                φ += m.obj_scale * (m.rho / 2) * sum(abs2, v)
             end
             for c in m.relaxed_ineqs
                 v = c(z)
-                φ += (m.rho / 2) * sum(abs2, max.(v, 0.0))
+                φ += m.obj_scale * (m.rho / 2) * sum(abs2, max.(v, 0.0))
             end
             φ
         end
@@ -698,7 +710,7 @@ function _jump_violation_hessian_sparse!(
         active[i] = true
     end
     hvals = zeros(length(jm.hess_rows))
-    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, m.jump_obj ? w : 0.0, mu_w)
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, m.jump_obj ? w * m.obj_scale : 0.0, mu_w)
     entries = Dict{Tuple{Int,Int},Float64}()
     @inbounds for k in eachindex(jm.hess_rows)
         a, b = jm.hess_rows[k], jm.hess_cols[k]
@@ -886,7 +898,7 @@ function _jump_violation_hessprod!(
         active[i] = true
     end
     hvals = zeros(length(jm.hess_rows))
-    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, m.jump_obj ? w : 0.0, mu_w)
+    NonconvexCore.jump_hessian_lagrangian!(jm, hvals, x, m.jump_obj ? w * m.obj_scale : 0.0, mu_w)
     fill!(y, 0.0)
     @inbounds for k in eachindex(jm.hess_rows)
         i, j = jm.hess_rows[k], jm.hess_cols[k]

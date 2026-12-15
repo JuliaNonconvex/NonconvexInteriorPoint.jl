@@ -277,11 +277,11 @@ function _native_slacked_lagrangian_value(
         φ = 0.0
         for c in m.relaxed_eqs
             v = c(x)
-            φ += (m.rho / 2) * sum(abs2, v)
+            φ += m.obj_scale * (m.rho / 2) * sum(abs2, v)
         end
         for c in m.relaxed_ineqs
             v = c(x)
-            φ += (m.rho / 2) * sum(abs2, max.(v, 0.0))
+            φ += m.obj_scale * (m.rho / 2) * sum(abs2, max.(v, 0.0))
         end
         φ
     else
@@ -366,6 +366,12 @@ function eval_slacked_cons!(
             r = offset:(offset + count(!, mask) - 1)
             copyto!(view(cI, r), v[.!mask])
         end
+        if !isempty(m.con_scale)
+            sc = m.con_scale
+            nE = length(cE)
+            nE > 0 && (cE .*= sc[1:nE])
+            length(cI) > 0 && (cI .*= sc[(nE + 1):(nE + length(cI))])
+        end
         return nothing
     end
     # eq rows (all)
@@ -449,6 +455,12 @@ function assemble_slacked_jacobian!(st::SlackedState, m::IPMModel)
             As = m.linAineq[.!mask, :]
             copyto!(view(st.J, row:(row + size(As, 1) - 1), :), Matrix(As))
             row += size(As, 1)
+        end
+        if !isempty(m.con_scale)
+            sc = m.con_scale
+            for r in 1:size(st.J, 1)
+                sc[r] == 1.0 || (view(st.J, r, :) .*= sc[r])
+            end
         end
         return st.J
     end
@@ -680,7 +692,12 @@ function _jump_slacked_jacobian_sparse(m::IPMModel, x::AbstractVector)
         push!(parts, m.linAeq)
     end
     isempty(rows) || push!(parts, J[rows, :])
-    return isempty(parts) ? spzeros(0, m.n) : reduce(vcat, parts)
+    isempty(parts) && return spzeros(0, m.n)
+    Jsl = reduce(vcat, parts)
+    if !isempty(m.con_scale)
+        Jsl = Diagonal(m.con_scale) * Jsl
+    end
+    return Jsl
 end
 
 function _fill_slacked_kkt_sparse!(
@@ -1162,6 +1179,51 @@ function _slacked_eval_residuals!(m::IPMModel, st::SlackedState, opts::IPMOption
     return primal_inf, dual_inf, scale
 end
 
+function _reset_function_scaling!(m::IPMModel)
+    m.obj_scale = 1.0
+    empty!(m.con_scale)
+    return m
+end
+
+# IPOPT/Uno-style gradient-based function scaling for the pure evaluator
+# slacked path: objective scaled to gradient norm <= 100; each constraint
+# row scaled to Jacobian row norm <= 100 (lower bound 1e-8).
+function _setup_slacked_scaling!(m::IPMModel, x::AbstractVector)
+    _reset_function_scaling!(m)
+    m.jump === nothing && return m
+    m.jump_obj || return m
+    m.n_jump_ineq == m.jump.nineq || return m
+    m.n_jump_eq == m.jump.neq || return m
+    length(m.nleqs) == (m.n_jump_eq > 0 ? 1 : 0) || return m
+    length(m.nlineqs) == (m.n_jump_ineq > 0 ? 1 : 0) || return m
+    isempty(m.setcons) || return m
+    isempty(m.relaxed_eqs) || return m
+    isempty(m.relaxed_ineqs) || return m
+    m.linAineq === nothing || return m
+    g = zeros(m.n)
+    _objective_gradient(m, x, g)
+    gn = maximum(abs, g; init = 0.0)
+    if isfinite(gn) && gn > 0.0
+        m.obj_scale = clamp(100.0 / gn, 1e-8, 1.0)
+    end
+    J = _jump_slacked_jacobian_sparse(m, x)
+    mE_ = NonconvexInteriorPoint.mE(m)
+    mI_ = n_slacked_rows(m)
+    size(J, 1) == mE_ + mI_ || (m.obj_scale = 1.0; return m)
+    rn = zeros(mE_ + mI_)
+    for col in 1:size(J, 2)
+        for k in nzrange(J, col)
+            r = J.rowval[k]
+            rn[r] = max(rn[r], abs(J.nzval[k]))
+        end
+    end
+    m.con_scale = [
+        (isfinite(rn[i]) && rn[i] > 0.0) ? clamp(100.0 / rn[i], 1e-8, 1.0) : 1.0 for
+        i in 1:(mE_ + mI_)
+    ]
+    return m
+end
+
 # WB / IPOPT filter: progress infeasibility (L1 of the slacked constraint
 # residuals cE and cI + s) and filtered barrier-objective measure.
 function _slacked_filter_theta!(
@@ -1232,6 +1294,11 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         opts.verbose && println("feasibility stage: restoring feasibility")
         _feasibility_stage!(m, x, opts; slacked=true)
     end
+    if opts.line_search === :filter
+        _setup_slacked_scaling!(m, x)
+    else
+        _reset_function_scaling!(m)
+    end
     cE0 = zeros(mE)
     cI0 = zeros(mI)
     eval_slacked_cons!(cE0, cI0, m, x)
@@ -1289,8 +1356,10 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         if st.mu <= opts.mu_min && primal_inf <= opts.tol
             gf_true = zeros(m.n)
             _objective_gradient(m, st.x, gf_true)
+            m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
             dual_proj = _projected_dual(m, st.x, gf_true)
-            if dual_proj <= max(100 * opts.tol * scale, 1e-4)
+            proj_scale = max(1.0, maximum(abs, gf_true; init = 0.0))
+            if dual_proj <= max(100 * opts.tol * proj_scale, 1e-4)
                 return _slacked_final_result(m, st, :converged, iter, opts)
             end
         end
@@ -1514,14 +1583,12 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         end
         st.x .= st.x .+ α .* dx
         st.s .= st.s .+ α .* ds
-        st.lamE .+= α .* view(dlam, 1:mE)
-        # the λI are the row duals of the slacked constraints (the WB
-        # constraint duals: the line-search-scaled step, since
-        # scale_duals_with_step_length = true); their positivity — the
-        # implied bound duals z = μ/s stay positive through the slack
-        # fraction-to-boundary — is enforced by the projection (the κ_Σ
-        # reset in the condensed form)
-        st.lamI .+= α .* dlamI
+        st.lamE .+= view(dlam, 1:mE)
+        # the λI are the row duals of the slacked constraints; take the
+        # full Newton dual step so the multipliers do not freeze when the
+        # primal fraction-to-boundary step length becomes tiny in the
+        # endgame. Positivity is enforced by the projection.
+        st.lamI .+= dlamI
         st.lamI .= max.(st.lamI, 0.0)
         # μ-aware slack floor: the fixed s_min clamp freezes the slacks far
         # above the central path once μ falls below it (s* ≈ μ/λ*), pinning
@@ -1626,10 +1693,11 @@ function _slacked_final_result(
         # double-counted by the NNLS
         gf_true = zeros(m.n)
         _objective_gradient(m, st.x, gf_true)
+        m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
         dual_proj = _projected_dual(m, st.x, gf_true)
-        scale = max(1.0, isempty(st.gf) ? 0.0 : maximum(abs, st.gf))
+        proj_scale = max(1.0, maximum(abs, gf_true; init = 0.0))
         if primal_inf <= max(100 * opts.tol, 1e-6) &&
-            dual_proj <= max(100 * opts.tol * scale, 1e-4)
+            dual_proj <= max(100 * opts.tol * proj_scale, 1e-4)
             status = :converged
         end
     end

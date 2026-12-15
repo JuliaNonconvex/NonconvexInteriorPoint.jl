@@ -82,6 +82,11 @@ mutable struct IPMModel
     # layout and one for the slacked layout (the patterns differ)
     kkt_cache::Any
     slacked_kkt_cache::Any
+    # IPOPT-style function scaling (set by the slacked filter path):
+    # objective is multiplied by obj_scale and constraint row i by
+    # con_scale[i] in the dense [equalities; slacked inequalities] layout.
+    obj_scale::Float64
+    con_scale::Vector{Float64}
 end
 
 mE(m::IPMModel) = n_eq_nl(m) + n_eq_lin(m)
@@ -570,6 +575,8 @@ function build_ipm_model(m::AbstractModel, opts::IPMOptions)
         n_jump_eq,
         nothing,
         nothing,
+        1.0,
+        Float64[],
     )
 end
 
@@ -599,7 +606,7 @@ function _aug_objective(m::IPMModel, x::AbstractVector)
         v = c(x)
         f += (m.rho / 2) * sum(abs2, max.(v, 0.0))
     end
-    return f
+    return m.obj_scale * f
 end
 
 _aug_obj_closure(m::IPMModel) = x -> _aug_objective(m, x)

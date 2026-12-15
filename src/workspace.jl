@@ -827,7 +827,7 @@ function _feasibility_stage!(
     wstage = slacked ? 1e-11 : 1e-8
     ε = slacked ? 1e-5 : 1e-2
     fθ = z -> _violation_objective(m, z; ε=ε)
-    f! = z -> fθ(z) + wstage * (m.obj === nothing ? 0.0 : Float64(m.obj(z)))
+    f! = z -> fθ(z) + wstage * m.obj_scale * (m.obj === nothing ? 0.0 : Float64(m.obj(z)))
     xt = similar(x)
     g = similar(x)
     dx = similar(x)
@@ -975,6 +975,7 @@ function _lsq_equality_multipliers!(st::IPMState, m::IPMModel, opts::IPMOptions)
 end
 
 function _ipm_solve!(m::IPMModel, opts::IPMOptions; x0::Vector{Float64}=m.x0)
+    _reset_function_scaling!(m)
     n = m.n
     mode = _solver_mode(m, opts)
     if mode === :direct
@@ -1086,13 +1087,13 @@ function _objective_gradient(m::IPMModel, x::AbstractVector, g::AbstractVector)
     if m.jump !== nothing && m.jump_obj
         gobj = similar(g)
         NonconvexCore.jump_objective_gradient!(m.jump, gobj, x)
-        copyto!(g, gobj)
+        copyto!(g, m.obj_scale .* gobj)
         # the evaluator objective excludes the relaxed-constraint penalties
         for c in m.relaxed_eqs
-            jtprod!(g, c, x, m.rho .* c(x))
+            jtprod!(g, c, x, m.obj_scale .* m.rho .* c(x))
         end
         for c in m.relaxed_ineqs
-            jtprod!(g, c, x, m.rho .* max.(c(x), 0.0))
+            jtprod!(g, c, x, m.obj_scale .* m.rho .* max.(c(x), 0.0))
         end
     else
         _, go = value_gradient(_aug_obj_closure(m), x)
@@ -1219,6 +1220,7 @@ function _final_result(
         # double-count
         gf_true = zeros(m.n)
         _objective_gradient(m, st.x, gf_true)
+        m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
         dual_proj = _projected_dual(m, st.x, gf_true)
         # both dual certificates must hold: the projected-dual fit alone can
         # pass at a point whose barrier stationarity residual is still large
