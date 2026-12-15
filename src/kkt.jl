@@ -1037,12 +1037,13 @@ function _ldl_truncated_solve!(sol::AbstractVector, F, rhs::AbstractVector, thre
     n = F.n
     y = rhs[F.P]
     Lp, Li, Lx, D = F.Lp, F.Li, F.Lx, F.d
+    # forward solve L y = b with L stored by columns: scatter each solved entry
+    # into the rows below it (gathering from unsolved entries is wrong)
     @inbounds for j in 1:n
-        xj = y[j]
+        yj = y[j]
         for p in Lp[j]:(Lp[j + 1] - 1)
-            xj -= Lx[p] * y[Li[p]]
+            y[Li[p]] -= Lx[p] * yj
         end
-        y[j] = xj
     end
     dmax = maximum(abs, D)
     @inbounds for j in 1:n
