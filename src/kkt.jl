@@ -1057,7 +1057,9 @@ function _ldl_truncated_solve!(sol::AbstractVector, F, rhs::AbstractVector, thre
             y[j] -= Lx[p] * y[Li[p]]
         end
     end
-    sol .= y
+    # y is in the factorization's permuted order: scatter back to the original
+    # unknowns (the LDLFactorizations convention, b[P] = y)
+    sol[F.P] .= y
     return sol
 end
 
