@@ -145,6 +145,27 @@ Options for [`IPMAlg`](@ref), constructed with keyword arguments
   excluded barrier labels) and `:merit` for the primal-barrier path.
 - `filter_gamma::Real = 1e-5`: the filter margin parameter (both the
   θ- and the f-switching margins).
+- `slacked_filter_gamma::Real = 1e-8`: the Wächter–Biegler filter margin
+  for the slacked filter path.
+- `filter_beta::Real = 0.99999`, `filter_small_infeasibility_factor::Real =
+  1e-4`, `filter_upper_bound::Real = 1e4`,
+  `filter_upper_bound_factor::Real = 1e4`,
+  `filter_armijo_fraction::Real = 1e-8`: Wächter–Biegler
+  filter constants for the slacked path.
+- `switching_delta::Real = 1.0`, `switching_merit_exponent::Real = 2.3`,
+  `switching_infeasibility_exponent::Real = 1.1`: switching-condition
+  parameters of the slacked filter line search.
+- `function_scaling::Bool = true`: enable IPOPT-style gradient-based
+  objective/constraint scaling on the pure evaluator slacked filter path.
+- `scale_duals_with_step_length::Bool = true`: scale the constraint-dual
+  Newton step by the line-search step length (otherwise take the full dual
+  step, safeguarded by the `λI ≥ 0` boundary).
+- `feasibility_margin::Real = 1e-2` and
+  `feasibility_objective_weight::Real = 1e-8`: violation margin and weak
+  objective pull for the primal-barrier feasibility stage;
+  `slacked_feasibility_margin::Real = 1e-5` and
+  `slacked_feasibility_objective_weight::Real = 1e-11` override them on the
+  slacked path.
 - `s_min::Real = 1e-8`: absolute floor used when clamping slacked
   inequality slacks after a step (bound distances are protected by the
   fraction-to-the-boundary `tau` and the outward bound relaxation).
@@ -191,6 +212,21 @@ struct IPMOptions
     feasibility_max_iter::Int
     verbose::Bool
     rng::Random.AbstractRNG
+    slacked_filter_gamma::Float64
+    filter_beta::Float64
+    filter_small_infeasibility_factor::Float64
+    filter_upper_bound::Float64
+    filter_upper_bound_factor::Float64
+    filter_armijo_fraction::Float64
+    switching_delta::Float64
+    switching_merit_exponent::Float64
+    switching_infeasibility_exponent::Float64
+    function_scaling::Bool
+    scale_duals_with_step_length::Bool
+    feasibility_margin::Float64
+    feasibility_objective_weight::Float64
+    slacked_feasibility_margin::Float64
+    slacked_feasibility_objective_weight::Float64
 end
 function IPMOptions(;
     tol::Real=1e-8,
@@ -226,6 +262,21 @@ function IPMOptions(;
     feasibility_max_iter::Integer=200,
     verbose::Bool=false,
     rng::Random.AbstractRNG=Random.default_rng(),
+    slacked_filter_gamma::Real=1e-8,
+    filter_beta::Real=0.99999,
+    filter_small_infeasibility_factor::Real=1e-4,
+    filter_upper_bound::Real=1e4,
+    filter_upper_bound_factor::Real=1e4,
+    filter_armijo_fraction::Real=1e-8,
+    switching_delta::Real=1.0,
+    switching_merit_exponent::Real=2.3,
+    switching_infeasibility_exponent::Real=1.1,
+    function_scaling::Bool=true,
+    scale_duals_with_step_length::Bool=true,
+    feasibility_margin::Real=1e-2,
+    feasibility_objective_weight::Real=1e-8,
+    slacked_feasibility_margin::Real=1e-5,
+    slacked_feasibility_objective_weight::Real=1e-11,
 )
     linear_solver in (:auto, :direct, :krylov) ||
         throw(ArgumentError("linear_solver must be :auto, :direct or :krylov"))
@@ -268,6 +319,21 @@ function IPMOptions(;
         Int(feasibility_max_iter),
         verbose,
         rng,
+        Float64(slacked_filter_gamma),
+        Float64(filter_beta),
+        Float64(filter_small_infeasibility_factor),
+        Float64(filter_upper_bound),
+        Float64(filter_upper_bound_factor),
+        Float64(filter_armijo_fraction),
+        Float64(switching_delta),
+        Float64(switching_merit_exponent),
+        Float64(switching_infeasibility_exponent),
+        function_scaling,
+        scale_duals_with_step_length,
+        Float64(feasibility_margin),
+        Float64(feasibility_objective_weight),
+        Float64(slacked_feasibility_margin),
+        Float64(slacked_feasibility_objective_weight),
     )
 end
 

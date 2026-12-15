@@ -14,6 +14,9 @@
 #
 # with g = ∇φ_μ, H_φ = ∇²φ_μ, and desired inertia (n, 0, 0).
 
+# Relative pivot-range threshold for the sparse LDL solves.
+const _SPARSE_PIVOT_RATIO = 1e-12
+
 # Solver state: primal iterate and evaluation buffers.
 mutable struct IPMState
     n::Int
@@ -754,6 +757,13 @@ function _scaled_eigen_kkt_solve!(st, n::Int)
                 rhs_s = st.rhs ./ s
                 LAPACK.sytrs!('U', Af, ipiv, rhs_s)
                 st.sol .= rhs_s ./ s
+                for _ in 1:2
+                    r = st.rhs .- st.K * st.sol
+                    norm(r) <= 1e-12 * max(norm(st.rhs), 1.0) && break
+                    rc = r ./ s
+                    LAPACK.sytrs!('U', Af, ipiv, rc)
+                    st.sol .+= rc ./ s
+                end
                 return true
             end
         end
@@ -1131,7 +1141,7 @@ function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Fl
                 # pivot-range check: reject near-singular factorizations and
                 # escalate the regularization instead of truncating into noise
                 dmin = minimum(abs, D)
-                if dmin > 1e-10 * dmax
+                if dmin > _SPARSE_PIVOT_RATIO * dmax
                     rhs_s = st.rhs ./ s
                     sols = zeros(length(rhs_s))
                     _ldl_truncated_solve!(sols, F, rhs_s, 1e-14)

@@ -656,6 +656,7 @@ const _INNER_FAILED_STATUSES = (
 )
 
 function _ipm_solve_inner!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
+    _reset_function_scaling!(m)
     t0 = time()
     x = _init_x!(copy(x0), m, opts)
     for (k, (c, set, em)) in enumerate(m.setcons)
@@ -738,6 +739,14 @@ function _strictly_feasible_zone(m::IPMModel, x::AbstractVector)
         isfinite(m.xl[i]) && (x[i] - m.xl[i] <= ε) && return false
         isfinite(m.xu[i]) && (m.xu[i] - x[i] <= ε) && return false
     end
+    for c in m.nleqs
+        for ci in _vec(c(x))
+            abs(ci) <= ε || return false
+        end
+    end
+    if m.linAeq !== nothing
+        maximum(abs, m.linAeq * x .- m.linbeq; init = 0.0) <= ε || return false
+    end
     return true
 end
 
@@ -817,15 +826,16 @@ function _feasibility_stage!(
     m::IPMModel, x::Vector{Float64}, opts::IPMOptions; slacked::Bool=false
 )
     opts.feasibility_max_iter > 0 || return nothing
-    _strictly_feasible_zone(m, x) && !slacked && return nothing
+    _strictly_feasible_zone(m, x) && return nothing
     # a weak objective pull on the violation minimization: the pure
     # violation measure can land in a poor feasible basin (the stage IS the
     # basin-chooser for infeasible starts); the weight is small enough to
     # leave the feasibility dynamics intact. For the slacked path the
     # original inequalities are absorbed by slacks, so only the constraint
     # residuals matter and the margin must not bias active constraints.
-    wstage = slacked ? 1e-11 : 1e-8
-    ε = slacked ? 1e-5 : 1e-2
+    wstage = slacked ? opts.slacked_feasibility_objective_weight :
+        opts.feasibility_objective_weight
+    ε = slacked ? opts.slacked_feasibility_margin : opts.feasibility_margin
     fθ = z -> _violation_objective(m, z; ε=ε)
     f! = z -> fθ(z) + wstage * m.obj_scale * (m.obj === nothing ? 0.0 : Float64(m.obj(z)))
     xt = similar(x)
@@ -1157,15 +1167,16 @@ function _projected_dual(m::IPMModel, x::AbstractVector, r::AbstractVector)
     bndrows = Int[]
     for i in 1:m.n
         m.fixed_bounds[i] && continue
+        btol = 1e-6 * max(1.0, abs(x[i]))
         # lower bound: violation xl_i - x_i <= 0 has Jacobian -e_i
-        if isfinite(m.xl[i]) && x[i] - m.xl[i] <= 1e-8
+        if isfinite(m.xl[i]) && x[i] - m.xl[i] <= btol
             row = zeros(1, m.n)
             row[1, i] = -1.0
             push!(rows, row)
             push!(bndrows, i)
         end
         # upper bound: violation x_i - xu_i <= 0 has Jacobian +e_i
-        if isfinite(m.xu[i]) && m.xu[i] - x[i] <= 1e-8
+        if isfinite(m.xu[i]) && m.xu[i] - x[i] <= btol
             row = zeros(1, m.n)
             row[1, i] = 1.0
             push!(rows, row)

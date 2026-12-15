@@ -785,7 +785,7 @@ function solve_slacked_kkt_sparse!(
                 # the rank-deficient power-flow Jacobian). Escalate the
                 # regularization instead of truncating into the noise.
                 dmin = minimum(abs, D)
-                if dmin > 1e-12 * dmax
+                if dmin > _SPARSE_PIVOT_RATIO * dmax
                     rhs_s = st.rhs ./ s
                     sols = zeros(length(rhs_s))
                     _ldl_truncated_solve!(sols, F, rhs_s, 1e-14)
@@ -974,7 +974,8 @@ function _slacked_soc!(
     stt::AbstractVector,
     h_trial::Float64,
     cE_trial::AbstractVector,
-    cI_trial::AbstractVector,
+    cI_trial::AbstractVector;
+    filter_ctx::Union{Nothing,NamedTuple}=nothing,
 )
     n, mE, mI = st.n, st.mE, st.mI
     rE = cE_trial .+ α0 .* st.cE
@@ -1000,20 +1001,58 @@ function _slacked_soc!(
         else
             _scaled_eigen_kkt_solve!(st, n)
         end
-        ok || return false, 0.0
+        ok || return false, 0.0, false
         dxs = view(st.sol, 1:n)
         dlams = view(st.sol, (n + 1):(n + mE + mI))
         dss = _slacked_ds(st)
         αsoc = _slacked_bound_step(st.x, st.s, dxs, dss, m, opts, st.mu)
-        αsoc > 1e-14 || return false, 0.0
+        αsoc > 1e-14 || return false, 0.0, false
         xt .= st.x .+ αsoc .* dxs
         stt .= st.s .+ αsoc .* dss
-        φ = slacked_merit(m, st, xt, stt, opts; ν=ν)
-        if isfinite(φ) && φ <= φ0 + 1e-4 * α0 * dφ
-            dx .= dxs
-            ds .= dss
-            dlam .= dlams
-            return true, αsoc
+        if filter_ctx === nothing
+            φ = slacked_merit(m, st, xt, stt, opts; ν=ν)
+            if isfinite(φ) && φ <= φ0 + 1e-4 * α0 * dφ
+                dx .= dxs
+                ds .= dss
+                dlam .= dlams
+                return true, αsoc, false
+            end
+        else
+            φbt = slacked_barrier_value(m, xt, stt, st.mu, opts)
+            htype_soc = false
+            soc_ok = false
+            if isfinite(φbt)
+                θt = _slacked_filter_theta!(cE_new, cI_new, m, xt, stt)
+                β = opts.filter_beta
+                γ = opts.slacked_filter_gamma
+                pred = -αsoc * filter_ctx.dφbar
+                switching = pred > 0.0 &&
+                    αsoc * ((-filter_ctx.dφbar)^opts.switching_merit_exponent) >
+                    opts.switching_delta *
+                    max(filter_ctx.θ_cur, 0.0)^opts.switching_infeasibility_exponent
+                if θt < β * filter_ctx.theta_upper
+                    if switching && filter_ctx.θ_cur <= filter_ctx.theta_min
+                        actual = filter_ctx.φbar_cur - φbt
+                        if actual >= opts.filter_armijo_fraction * max(0.0, pred)
+                            soc_ok = true
+                        end
+                    elseif filter_ctx.θ_cur > 0.0 &&
+                        (θt < β * filter_ctx.θ_cur ||
+                         φbt < filter_ctx.φbar_cur - γ * filter_ctx.θ_cur) &&
+                        _slacked_filter_acceptable(
+                            filter_ctx.filter, θt, φbt, β, γ
+                        )
+                        soc_ok = true
+                        htype_soc = true
+                    end
+                end
+            end
+            if soc_ok
+                dx .= dxs
+                ds .= dss
+                dlam .= dlams
+                return true, αsoc, htype_soc
+            end
         end
         # update: r_soc = α_soc·r_soc + c(x_trial_soc)
         eval_slacked_cons!(cE_new, cI_new, m, xt)
@@ -1021,12 +1060,12 @@ function _slacked_soc!(
             isempty(cE_new) ? 0.0 : maximum(abs, cE_new),
             isempty(cI_new) ? 0.0 : maximum(abs, cI_new .+ stt; init=0.0),
         )
-        h_new > 0.99 * h_old && return false, 0.0
+        h_new > 0.99 * h_old && return false, 0.0, false
         rE .= αsoc .* rE .+ cE_new
         rI .= αsoc .* rI .+ (cI_new .+ stt)
         h_old = h_new
     end
-    return false, 0.0
+    return false, 0.0, false
 end
 
 # ---------------------------------------------------------------------------
@@ -1249,12 +1288,24 @@ function _slacked_filter_acceptable(
 end
 
 function _slacked_filter_add!(
-    filter::Vector{Tuple{Float64,Float64}}, θ::Float64, φ::Float64
+    filter::Vector{Tuple{Float64,Float64}},
+    θ::Float64,
+    φ::Float64,
+    β::Float64,
+    γ::Float64,
 )
-    # drop entries dominated by the new pair, then append (small filters)
+    # an existing entry dominates the new pair if the new pair is not
+    # acceptable with respect to it
+    for (θj, φj) in filter
+        (θ < β * θj || φ < φj - γ * θj) || return filter
+    end
+    # drop entries whose forbidden region is contained in the new one
     filter2 = Tuple{Float64,Float64}[]
     for (θj, φj) in filter
-        (θ <= θj && φ <= φj) || push!(filter2, (θj, φj))
+        if θ <= θj && (φ - γ * θ) <= (φj - γ * θj)
+            continue
+        end
+        push!(filter2, (θj, φj))
     end
     push!(filter2, (θ, φ))
     resize!(filter, length(filter2))
@@ -1294,7 +1345,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         opts.verbose && println("feasibility stage: restoring feasibility")
         _feasibility_stage!(m, x, opts; slacked=true)
     end
-    if opts.line_search === :filter
+    if opts.line_search === :filter && opts.function_scaling
         _setup_slacked_scaling!(m, x)
     else
         _reset_function_scaling!(m)
@@ -1327,8 +1378,8 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     _theta0_work = zeros(mE)
     _thetaI_work = zeros(mI)
     initial_theta = _slacked_filter_theta!(_theta0_work, _thetaI_work, m, st.x, st.s)
-    theta_upper = max(1e4, 1e4 * initial_theta)
-    theta_min = 1e-4 * max(1.0, initial_theta)
+    theta_upper = max(opts.filter_upper_bound, opts.filter_upper_bound_factor * initial_theta)
+    theta_min = opts.filter_small_infeasibility_factor * max(1.0, initial_theta)
     filter_mu = st.mu
     restorations = 0
 
@@ -1342,8 +1393,10 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
             filter_mu = st.mu
             θr = sum(abs, st.cE) + sum(abs, st.cI .+ st.s)
             initial_theta = θr
-            theta_upper = max(1e4, 1e4 * θr)
-            theta_min = 1e-4 * max(1.0, θr)
+            theta_upper = max(
+                opts.filter_upper_bound, opts.filter_upper_bound_factor * θr
+            )
+            theta_min = opts.filter_small_infeasibility_factor * max(1.0, θr)
         end
 
         # --- convergence ---
@@ -1477,21 +1530,24 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                 if isfinite(φbt)
                     θt = _slacked_filter_theta!(cE_trial, cI_trial, m, xt, stt)
                     pred = -α * dφbar
+                    β = opts.filter_beta
+                    γ = opts.slacked_filter_gamma
                     switching = pred > 0.0 &&
-                        α * ((-dφbar)^2.3) > 1.0 * max(θ_cur, 0.0)^1.1
-                    if θt < 0.99999 * theta_upper
+                        α * ((-dφbar)^opts.switching_merit_exponent) >
+                        opts.switching_delta * max(θ_cur, 0.0)^opts.switching_infeasibility_exponent
+                    if θt < β * theta_upper
                         if switching && θ_cur <= theta_min
                             actual = φbar_cur - φbt
-                            if actual >= 1e-8 * max(0.0, pred)
+                            if actual >= opts.filter_armijo_fraction * max(0.0, pred)
                                 accepted = true
                                 break
                             end
                         else
                             if θ_cur > 0.0 &&
-                                (θt < 0.99999 * θ_cur ||
-                                 φbt < φbar_cur - 1e-8 * θ_cur) &&
+                                (θt < β * θ_cur ||
+                                 φbt < φbar_cur - γ * θ_cur) &&
                                 _slacked_filter_acceptable(
-                                    slacked_filter, θt, φbt, 0.99999, 1e-8
+                                    slacked_filter, θt, φbt, β, γ
                                 )
                                 htype = true
                                 accepted = true
@@ -1507,23 +1563,44 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                     break
                 end
             end
-            if α == α0 && mode === :direct && opts.line_search !== :filter
-                eval_slacked_cons!(cE_trial, cI_trial, m, xt)
-                h_trial = max(
-                    isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
-                    isempty(cI_trial) ? 0.0 : maximum(abs, cI_trial .+ stt; init=0.0),
-                )
+            if α == α0 && mode === :direct
+                if opts.line_search === :filter
+                    # cE_trial/cI_trial were just evaluated for the trial
+                    h_trial = max(
+                        isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
+                        isempty(cI_trial) ? 0.0 :
+                        maximum(abs, cI_trial .+ stt; init=0.0),
+                    )
+                else
+                    eval_slacked_cons!(cE_trial, cI_trial, m, xt)
+                    h_trial = max(
+                        isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
+                        isempty(cI_trial) ? 0.0 :
+                        maximum(abs, cI_trial .+ stt; init=0.0),
+                    )
+                end
                 if h_trial >= h0
                     sol0 = copy(st.sol)
                     rhs0 = copy(st.rhs)
-                    ok, αsoc = _slacked_soc!(
+                    ctx = opts.line_search === :filter ?
+                        (
+                            filter = slacked_filter,
+                            θ_cur = θ_cur,
+                            φbar_cur = φbar_cur,
+                            dφbar = dφbar,
+                            theta_upper = theta_upper,
+                            theta_min = theta_min,
+                        ) : nothing
+                    ok, αsoc, htype_soc = _slacked_soc!(
                         st, m, opts, ν, φ0, dφ, α0,
-                        dx, ds, dlam, xt, stt, h_trial, cE_trial, cI_trial,
+                        dx, ds, dlam, xt, stt, h_trial, cE_trial, cI_trial;
+                        filter_ctx = ctx,
                     )
                     copyto!(st.rhs, rhs0)
                     if ok
                         α = αsoc
                         accepted = true
+                        htype = htype_soc
                         break
                     end
                     st.sol .= sol0
@@ -1532,7 +1609,9 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
             α *= 0.5
         end
         if htype
-            _slacked_filter_add!(slacked_filter, θ_cur, φbar_cur)
+            _slacked_filter_add!(
+                slacked_filter, θ_cur, φbar_cur, opts.filter_beta, opts.slacked_filter_gamma
+            )
         end
         if !accepted
             if primal_inf <= 100 * opts.tol && dual_inf <= max(100 * opts.tol, 1e-4)
@@ -1571,9 +1650,15 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                         )
                         filter_mu = st.mu
                         initial_theta = θr
-                        theta_upper = max(1e4, 1e4 * θr)
-                        theta_min = 1e-4 * max(1.0, θr)
+                        theta_upper = max(
+                            opts.filter_upper_bound,
+                            opts.filter_upper_bound_factor * θr,
+                        )
+                        theta_min = opts.filter_small_infeasibility_factor * max(1.0, θr)
                     end
+                    st.last_E = Inf
+                    nstall = 0
+                    prev_dual = Inf
                     continue
                 else
                     st.x .= x_old
@@ -1583,12 +1668,19 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         end
         st.x .= st.x .+ α .* dx
         st.s .= st.s .+ α .* ds
-        st.lamE .+= view(dlam, 1:mE)
-        # the λI are the row duals of the slacked constraints; take the
-        # full Newton dual step so the multipliers do not freeze when the
-        # primal fraction-to-boundary step length becomes tiny in the
-        # endgame. Positivity is enforced by the projection.
-        st.lamI .+= dlamI
+        αd = opts.scale_duals_with_step_length ? α : 1.0
+        # keep lamI nonnegative with a dual fraction-to-boundary cap
+        @inbounds for i in 1:mI
+            if dlamI[i] < 0.0
+                αmax_i = -st.lamI[i] / dlamI[i]
+                αmax_i >= 0.0 && (αd = min(αd, 0.995 * αmax_i))
+            end
+        end
+        αd = max(αd, 0.0)
+        st.lamE .+= αd .* view(dlam, 1:mE)
+        # the λI are the row duals of the slacked constraints; their
+        # positivity is safeguarded by the separate dual step length above
+        st.lamI .+= αd .* dlamI
         st.lamI .= max.(st.lamI, 0.0)
         # μ-aware slack floor: the fixed s_min clamp freezes the slacks far
         # above the central path once μ falls below it (s* ≈ μ/λ*), pinning
