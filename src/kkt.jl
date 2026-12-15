@@ -1113,7 +1113,7 @@ function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Fl
             false
         end
         if okf
-            D = F.D
+            D = F.d # the diagonal vector (F.D is a Diagonal matrix)
             dmax = maximum(abs, D)
             npos = count(>(1e-12 * dmax), D)
             nneg = count(<(-1e-12 * dmax), D)

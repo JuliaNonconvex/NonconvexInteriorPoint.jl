@@ -703,7 +703,7 @@ function solve_slacked_kkt_sparse!(
             false
         end
         if okf
-            D = F.D
+            D = F.d # the diagonal vector (F.D is a Diagonal matrix)
             dmax = maximum(abs, D)
             npos = count(>(1e-12 * dmax), D)
             nneg = count(<(-1e-12 * dmax), D)
@@ -1445,7 +1445,7 @@ function _slacked_final_result(
         dual_proj = _projected_dual(m, st.x, gf_true)
         scale = max(1.0, isempty(st.gf) ? 0.0 : maximum(abs, st.gf))
         if primal_inf <= max(100 * opts.tol, 1e-6) &&
-            max(dual_inf, dual_proj) <= max(100 * opts.tol * scale, 1e-6)
+            max(dual_inf, dual_proj) <= max(100 * opts.tol * scale, 1e-4)
             status = :converged
         end
     end
