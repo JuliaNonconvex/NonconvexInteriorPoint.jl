@@ -717,10 +717,16 @@ function solve_slacked_kkt_sparse!(
                 # regularization instead of truncating into the noise.
                 dmin = minimum(abs, D)
                 if dmin > 1e-10 * dmax
-                    sols = zeros(size(K, 1))
-                    _ldl_truncated_solve!(sols, F, copy(st.rhs) ./ s, 1e-14)
-                    st.sol .= sols ./ s
-                    return true
+                    rhs_s = st.rhs ./ s
+                    sols = zeros(length(rhs_s))
+                    _ldl_truncated_solve!(sols, F, rhs_s, 1e-14)
+                    # reject numerically unreliable solves (the scaled KKT
+                    # can be very ill-conditioned); escalate or fall back dense
+                    relres = norm(Ks * sols - rhs_s) / max(norm(rhs_s), 1.0)
+                    if isfinite(relres) && relres <= 1e-8
+                        st.sol .= sols ./ s
+                        return true
+                    end
                 end
             end
         end
