@@ -1137,8 +1137,11 @@ function _final_result(
         gf_true = zeros(m.n)
         _objective_gradient(m, st.x, gf_true)
         dual_proj = _projected_dual(m, st.x, gf_true)
+        # both dual certificates must hold: the projected-dual fit alone can
+        # pass at a point whose barrier stationarity residual is still large
+        # (seen on the OPF case 118, ~4% above the optimum)
         if primal_inf <= 1000 * opts.tol &&
-            min(dual_inf, dual_proj) <= max(100 * opts.tol, 1e-4)
+            max(dual_inf, dual_proj) <= max(100 * opts.tol, 1e-4)
             status = :converged
         end
     end
