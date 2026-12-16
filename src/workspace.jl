@@ -789,12 +789,45 @@ end
 # solver).
 function _violation_objective(
     m::IPMModel, x::AbstractVector; ε::Float64=1e-2, slacked::Bool=false,
+    buf::Union{Nothing,AbstractVector}=nothing,
 )
     v = 0.0
-    for (k, c) in enumerate(m.nlineqs)
-        slacked && !m.nlineq_barrier[k] && continue
-        for ci in _vec(c(x))
-            ci + ε > 0 && (v += (ci + ε)^2 / 2)
+    if m.jump !== nothing
+        jm = m.jump
+        nji, nje = m.n_jump_ineq, m.n_jump_eq
+        need_jump_ineq = nji > 0 &&
+            !(slacked && !m.nlineq_barrier[1])
+        need_jump_eq = nje > 0
+        if need_jump_ineq || need_jump_eq
+            g = (buf !== nothing && length(buf) >= nji + nje) ?
+                buf : zeros(Float64, nji + nje)
+            NonconvexCore.jump_constraint_values!(jm, g, x)
+            if need_jump_ineq
+                @inbounds for i in 1:nji
+                    t = g[i] + ε
+                    t > 0 && (v += t * t / 2)
+                end
+            end
+            if need_jump_eq
+                @inbounds for i in 1:nje
+                    t = g[nji + i]
+                    v += t * t / 2
+                end
+            end
+        end
+        for (k, c) in enumerate(m.nlineqs)
+            (nji > 0 ? k > 1 : true) || continue
+            slacked && !m.nlineq_barrier[k] && continue
+            for ci in _vec(c(x))
+                ci + ε > 0 && (v += (ci + ε)^2 / 2)
+            end
+        end
+    else
+        for (k, c) in enumerate(m.nlineqs)
+            slacked && !m.nlineq_barrier[k] && continue
+            for ci in _vec(c(x))
+                ci + ε > 0 && (v += (ci + ε)^2 / 2)
+            end
         end
     end
     if m.linAineq !== nothing
@@ -804,8 +837,16 @@ function _violation_objective(
             ci + ε > 0 && (v += (ci + ε)^2 / 2)
         end
     end
-    for c in m.nleqs
-        v += sum(abs2, _vec(c(x))) / 2
+    if m.jump !== nothing
+        nji, nje = m.n_jump_ineq, m.n_jump_eq
+        for (k, c) in enumerate(m.nleqs)
+            (nje > 0 ? k > 1 : true) || continue
+            v += sum(abs2, _vec(c(x))) / 2
+        end
+    else
+        for c in m.nleqs
+            v += sum(abs2, _vec(c(x))) / 2
+        end
     end
     if m.linAeq !== nothing
         v += sum(abs2, m.linAeq * x .- m.linbeq) / 2
@@ -907,10 +948,19 @@ function _feasibility_stage!(
          opts.feasibility_objective_weight) : objective_weight
     ε = margin === nothing ?
         (slacked ? opts.slacked_feasibility_margin : opts.feasibility_margin) : margin
-    fθ = z -> _violation_objective(m, z; ε=ε)
+    stage_cons_buf = m.jump === nothing ? nothing :
+        zeros(Float64, m.n_jump_ineq + m.n_jump_eq)
+    fθ = z -> _violation_objective(m, z; ε=ε, buf=stage_cons_buf)
     f! = z -> begin
-        val = fθ(z) + wstage * m.obj_scale *
-            (m.obj === nothing ? 0.0 : Float64(m.obj(z)))
+        objval = if m.obj === nothing
+            0.0
+        elseif m.jump !== nothing && m.jump_obj
+            m.jump.objective_sign *
+                NonconvexCore.jump_objective_value(m.jump, z)
+        else
+            Float64(m.obj(z))
+        end
+        val = fθ(z) + wstage * m.obj_scale * objval
         if x_ref !== nothing && prox != 0.0
             val += 0.5 * prox * sum(abs2, z .- x_ref)
         end
@@ -926,13 +976,18 @@ function _feasibility_stage!(
     # (scaled down one order) and escalate until the sparse Cholesky succeeds
     # instead of falling back to a costly MINRES solve.
     δ_sparse = 1e-10
+    stage_work = (m.jump !== nothing && m.n > 512) ?
+        _StageSparseWorkspace(m) : nothing
+    stage_chol = nothing
+    stage_chol_ptr = nothing
+    stage_chol_row = nothing
     for iter in 1:max_iter
         time() > deadline && return nothing
         m.counter[] += 1 + length(m.nlineqs) + length(m.nleqs)
         Hs_pre = nothing
         if m.jump !== nothing && m.n > 512
             Hs_pre = _jump_stage_gradient_hessian_sparse!(
-                g, m, x, wstage; ε=ε, x_ref=x_ref, prox=prox
+                g, m, x, wstage; ε=ε, x_ref=x_ref, prox=prox, work=stage_work
             )
         elseif m.jump !== nothing
             _jump_stage_gradient!(g, m, x, wstage; ε=ε, x_ref=x_ref, prox=prox)
@@ -953,7 +1008,28 @@ function _feasibility_stage!(
             δ = δ_sparse
             for retry in 1:30
                 okd = try
-                    F = cholesky(Symmetric(Hs) + δ * I)
+                    same_pattern = stage_chol !== nothing &&
+                        stage_chol_ptr == Hs.colptr &&
+                        stage_chol_row == Hs.rowval
+                    F = if same_pattern
+                        Ftry = cholesky!(
+                            stage_chol, Symmetric(Hs); shift=δ, check=false
+                        )
+                        if !issuccess(Ftry)
+                            stage_chol = nothing
+                            throw(LinearAlgebra.PosDefException(1))
+                        end
+                        Ftry
+                    else
+                        Fnew = cholesky(
+                            Symmetric(Hs); shift=δ, check=false
+                        )
+                        issuccess(Fnew) || throw(LinearAlgebra.PosDefException(1))
+                        stage_chol = Fnew
+                        stage_chol_ptr = copy(Hs.colptr)
+                        stage_chol_row = copy(Hs.rowval)
+                        Fnew
+                    end
                     ldiv!(dx, F, .-g)
                     true
                 catch
@@ -1213,15 +1289,15 @@ end
 # Objective gradient only (no barrier or multiplier terms).
 function _objective_gradient(m::IPMModel, x::AbstractVector, g::AbstractVector)
     if m.jump !== nothing && m.jump_obj
-        gobj = similar(g)
-        NonconvexCore.jump_objective_gradient!(m.jump, gobj, x)
-        copyto!(g, m.obj_scale .* gobj)
+        NonconvexCore.jump_objective_gradient!(m.jump, g, x)
+        m.obj_scale != 1.0 && (g .*= m.obj_scale)
         # the evaluator objective excludes the relaxed-constraint penalties
         for c in m.relaxed_eqs
             jtprod!(g, c, x, m.obj_scale .* m.rho .* c(x))
         end
         for c in m.relaxed_ineqs
-            jtprod!(g, c, x, m.obj_scale .* m.rho .* max.(c(x), 0.0))
+            v = c(x)
+            jtprod!(g, c, x, m.obj_scale .* m.rho .* max.(v, 0.0))
         end
     else
         _, go = value_gradient(_aug_obj_closure(m), x)

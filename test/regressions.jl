@@ -135,3 +135,51 @@ end
     @test Hs isa SparseMatrixCSC
     @test Matrix(Hs) ≈ Hd atol = 1e-10
 end
+
+@testitem "Regression: cached slacked sparse KKT blocks match reference assembly" begin
+    using NonconvexInteriorPoint, NonconvexCore, JuMP, SparseArrays, LinearAlgebra
+    const N = NonconvexInteriorPoint
+
+    jm = JuMP.Model()
+    @variable(jm, -5.0 <= x[1:3] <= 5.0, start=0.5)
+    fix(x[3], 0.7; force=true)
+    @objective(jm, Min, x[1]^2 + 2.0 * x[2]^2)
+    @constraint(jm, x[1]^2 + x[2] <= 3.0)
+    @constraint(jm, x[1] + x[2] >= 0.2)
+    @constraint(jm, x[1] - x[2] == 0.1)
+    dm = DictModel(jm)
+    vm, _, _ = NonconvexCore.tovecmodel(dm, NonconvexCore.getinit(dm))
+    opts = IPMOptions(slacks=true, function_scaling=false)
+    m = N.build_ipm_model(vm, opts)
+    x = [0.4, 0.5, 0.7]
+    cE = zeros(N.mE(m))
+    cI = zeros(N.n_slacked_rows(m))
+    N.eval_slacked_cons!(cE, cI, m, x)
+    s = [max(-cI[i], 1e-2) for i in eachindex(cI)]
+    st = N.SlackedState(m, x, s, 0.1)
+    st.lamE .= 0.2
+    st.lamI .= 0.3
+    N._slacked_eval_residuals!(m, st, opts)
+
+    cache = N._get_slacked_jump_cache!(st, m)
+    @test cache !== nothing
+    Jc = N._slacked_jacobian_cached!(st, m)
+    Jref = N._jump_slacked_jacobian_sparse(m, st.x)
+    @test Matrix(Jc) ≈ Matrix(Jref) atol = 1e-12
+
+    Hc = N._slacked_hessian_sparse_generic(m, st, opts)
+    jm_ = m.jump
+    w = N._jump_slacked_weights(m, st.lamE, st.lamI)
+    hv = zeros(length(jm_.hess_rows))
+    NonconvexCore.jump_hessian_lagrangian!(
+        jm_, hv, st.x, m.obj_scale, w
+    )
+    Hraw = sparse(jm_.hess_rows, jm_.hess_cols, hv, m.n, m.n)
+    Href = Hraw + sparse(transpose(Hraw)) - spdiagm(0 => diag(Hraw))
+    Href = Href + spdiagm(0 => N._slacked_sigma_x(st, m, opts))
+    @test Matrix(Hc) ≈ Matrix(Href) atol = 1e-12
+
+    Kc = N._update_slacked_jump_kkt!(cache, m, st, opts, 1e-10, 1e-12, 0.0)
+    Kref = N._slacked_kkt_matrix_lu(Hc, Jc, st, 1e-10, 1e-12, 0.0)
+    @test Matrix(Kc) ≈ Matrix(Kref) atol = 1e-12
+end

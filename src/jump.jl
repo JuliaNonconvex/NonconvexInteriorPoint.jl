@@ -98,9 +98,8 @@ function _jump_barrier_gradient!(
     nineq, neq = jm.nineq, jm.neq
     nji = m.n_jump_ineq
     if m.jump_obj
-        gobj = similar(g)
-        NonconvexCore.jump_objective_gradient!(jm, gobj, x)
-        copyto!(g, m.obj_scale .* gobj)
+        NonconvexCore.jump_objective_gradient!(jm, g, x)
+        m.obj_scale != 1.0 && (g .*= m.obj_scale)
         # the evaluator objective excludes the relaxed-constraint penalties
         for c in m.relaxed_eqs
             v = c(x)
@@ -719,22 +718,82 @@ function _jump_violation_gradient!(
     return g
 end
 
+# Reusable buffers for the large-model feasibility-stage Newton step.
+mutable struct _StageSparseWorkspace
+    n::Int
+    gvals::Vector{Float64}
+    a::Vector{Float64}
+    mu_w::Vector{Float64}
+    active::Vector{Bool}
+    hvals::Vector{Float64}
+    gobj::Vector{Float64}
+    diagadd::Vector{Float64}
+    J::SparseMatrixCSC{Float64,Int}
+    jac_vals::Vector{Float64}
+    jac_pos::Vector{Int}
+end
+
+function _StageSparseWorkspace(m::IPMModel)
+    jm = m.jump
+    n = m.n
+    nr = jm.nineq + jm.neq
+    jr, jc = NonconvexCore.jump_jacobian_structure(jm)
+    Jpat = _sparse_pattern_from_coords(jr, jc, nr, n)
+    jac_pos = zeros(Int, length(jr))
+    @inbounds for k in eachindex(jr)
+        jac_pos[k] = _csc_lookup(Jpat.colptr, Jpat.rowval, jr[k], jc[k])
+    end
+    return _StageSparseWorkspace(
+        n,
+        zeros(nr),
+        zeros(nr),
+        zeros(nr),
+        falses(nr),
+        zeros(length(jm.hess_rows)),
+        zeros(n),
+        zeros(n),
+        Jpat,
+        zeros(length(jr)),
+        jac_pos,
+    )
+end
+
+function _update_stage_workspace_jacobian!(
+    ws::_StageSparseWorkspace, jm, x::AbstractVector
+)
+    NonconvexCore.jump_jacobian!(jm, ws.jac_vals, x)
+    fill!(ws.J.nzval, 0.0)
+    @inbounds for k in eachindex(ws.jac_pos)
+        ws.J.nzval[ws.jac_pos[k]] += ws.jac_vals[k]
+    end
+    return ws.J
+end
+
 # Combined feasibility-stage gradient and sparse Hessian: shares the single
 # evaluator constraint-value pass and Jacobian evaluation between the
 # gradient and the Gauss-Newton/violation Hessian.
 function _jump_stage_gradient_hessian_sparse!(
     g::AbstractVector, m::IPMModel, x::AbstractVector, w::Float64;
     ε::Float64=1e-2, x_ref::Union{Nothing,AbstractVector}=nothing,
-    prox::Float64=0.0,
+    prox::Float64=0.0, work=nothing,
 )
     jm = m.jump
     n = m.n
     nineq, neq = jm.nineq, jm.neq
-    gvals = zeros(nineq + neq)
+    ws = if work isa _StageSparseWorkspace && work.n == n
+        work
+    else
+        _StageSparseWorkspace(m)
+    end
+    gvals = ws.gvals
+    a = ws.a
+    mu_w = ws.mu_w
+    active = ws.active
+    fill!(gvals, 0.0)
     NonconvexCore.jump_constraint_values!(jm, gvals, x)
-    a = zeros(nineq + neq)
-    mu_w = zeros(nineq + neq)
-    active = zeros(Bool, nineq + neq)
+    fill!(a, 0.0)
+    fill!(mu_w, 0.0)
+    fill!(active, false)
     @inbounds for i in 1:nineq
         if gvals[i] + ε > 0
             a[i] = gvals[i] + ε
@@ -747,9 +806,9 @@ function _jump_stage_gradient_hessian_sparse!(
         mu_w[i] = gvals[i]
         active[i] = true
     end
-    J = NonconvexCore.jump_jacobian(jm, x)
+    J = _update_stage_workspace_jacobian!(ws, jm, x)
     mul!(g, J', a)
-    hvals = zeros(length(jm.hess_rows))
+    hvals = ws.hvals
     NonconvexCore.jump_hessian_lagrangian!(
         jm, hvals, x, m.jump_obj ? w * m.obj_scale : 0.0, mu_w
     )
@@ -789,7 +848,7 @@ function _jump_stage_gradient_hessian_sparse!(
         jtprod!(g, c, x, _vec(c(x)))
     end
     if w != 0.0 && m.obj !== nothing
-        gobj = zeros(n)
+        gobj = ws.gobj
         _objective_gradient(m, x, gobj)
         g .+= w .* gobj
     end
@@ -800,8 +859,12 @@ function _jump_stage_gradient_hessian_sparse!(
         catch
         end
     end
-    H = H + _stage_objective_extra_hessian_sparse(m, x, w)
-    diagadd = zeros(n)
+    if m.obj !== nothing && !(m.jump_obj && isempty(m.relaxed_eqs) &&
+                              isempty(m.relaxed_ineqs))
+        H = H + _stage_objective_extra_hessian_sparse(m, x, w)
+    end
+    diagadd = ws.diagadd
+    fill!(diagadd, 0.0)
     @inbounds for i in 1:n
         m.fixed_bounds[i] && continue
         if isfinite(m.xl[i]) && x[i] < m.xl[i] + ε
@@ -944,7 +1007,10 @@ function _jump_violation_hessian_sparse!(
         catch
         end
     end
-    H = H + _stage_objective_extra_hessian_sparse(m, x, w)
+    if m.obj !== nothing && !(m.jump_obj && isempty(m.relaxed_eqs) &&
+                              isempty(m.relaxed_ineqs))
+        H = H + _stage_objective_extra_hessian_sparse(m, x, w)
+    end
     diagadd = zeros(n)
     @inbounds for i in 1:n
         bounds_active = false

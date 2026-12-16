@@ -38,6 +38,7 @@ mutable struct IPMState
     K::Matrix{Float64}
     rhs::Vector{Float64}
     sol::Vector{Float64}
+    dense_work::Any
 end
 
 function IPMState(m::IPMModel, x::Vector{Float64}, mu::Float64)
@@ -64,6 +65,7 @@ function IPMState(m::IPMModel, x::Vector{Float64}, mu::Float64)
         zeros(0, 0),
         zeros(N),
         zeros(N),
+        nothing,
     )
     return st
 end
@@ -759,47 +761,71 @@ end
 
 function _scaled_eigen_kkt_solve!(st, n::Int)
     N = size(st.K, 1)
-    s = Vector{Float64}(undef, N)
-    @inbounds for i in 1:N
-        s[i] = sqrt(max(abs(st.K[i, i]), 1e-20))
+    work = st.dense_work
+    if !(work isa NamedTuple) || work.N != N
+        work = (
+            N = N,
+            s = Vector{Float64}(undef, N),
+            Ks = Matrix{Float64}(undef, N, N),
+            F = Matrix{Float64}(undef, N, N),
+            rhs = Vector{Float64}(undef, N),
+            res = Vector{Float64}(undef, N),
+        )
+        st.dense_work = work
     end
-    Ks = (st.K ./ s) ./ s'
+    s = work.s
+    Ks = work.Ks
+    F = work.F
+    rhs_s = work.rhs
+    res = work.res
+    K = st.K
+    @inbounds for i in 1:N
+        s[i] = sqrt(max(abs(K[i, i]), 1e-20))
+    end
+    @inbounds for j in 1:N
+        sj = s[j]
+        for i in 1:N
+            Ks[i, j] = K[i, j] / (s[i] * sj)
+        end
+    end
     # fast path: LDLᵀ with inertia from the factorization (the congruent
     # scaling keeps every block at unit scale; the pivot range flags the
     # near-singular directions where the plain back-solve would amplify)
-    F = copy(Ks)
+    copyto!(F, Ks)
     Af, ipiv, info = LAPACK.sytrf!('U', F)
     if info == 0
         npos, _, nzero = _ldl_inertia(Af, ipiv)
         if npos == n && nzero == 0
             pmin, pmax = _ldl_pivot_range(Af, ipiv)
             if pmin > 1e-10 * pmax
-                rhs_s = st.rhs ./ s
+                @inbounds for i in 1:N
+                    rhs_s[i] = st.rhs[i] / s[i]
+                end
                 LAPACK.sytrs!('U', Af, ipiv, rhs_s)
-                st.sol .= rhs_s ./ s
+                @inbounds for i in 1:N
+                    st.sol[i] = rhs_s[i] / s[i]
+                end
                 for _ in 1:2
-                    r = st.rhs .- st.K * st.sol
-                    norm(r) <= 1e-12 * max(norm(st.rhs), 1.0) && break
-                    rc = r ./ s
-                    LAPACK.sytrs!('U', Af, ipiv, rc)
-                    st.sol .+= rc ./ s
+                    mul!(res, K, st.sol)
+                    @inbounds for i in 1:N
+                        res[i] = st.rhs[i] - res[i]
+                    end
+                    norm(res) <= 1e-12 * max(norm(st.rhs), 1.0) && break
+                    @inbounds for i in 1:N
+                        rhs_s[i] = res[i] / s[i]
+                    end
+                    LAPACK.sytrs!('U', Af, ipiv, rhs_s)
+                    @inbounds for i in 1:N
+                        st.sol[i] += rhs_s[i] / s[i]
+                    end
                 end
                 return true
             end
         end
     end
-    # degenerate fallback: eigen decomposition of the scaled system; reject
-    # inertia failures or near-zero eigenvalues rather than truncating
-    E = eigen(Symmetric(Ks))
-    npos = count(>(0.0), E.values)
-    nzero = count(v -> abs(v) < 1e-14, E.values)
-    (npos == n && nzero == 0) || return false
-    y = E.vectors' * (st.rhs ./ s)
-    @inbounds for i in eachindex(y)
-        y[i] /= E.values[i]
-    end
-    st.sol .= (E.vectors * y) ./ s
-    return true
+    # Inertia/pivot failures return false so the caller escalates the
+    # regularization rather than paying for a dense O(N³) eigendecomposition.
+    return false
 end
 
 # Cached sparse-KKT structure for JuMP-converted models: the KKT sparsity

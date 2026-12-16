@@ -41,6 +41,9 @@ mutable struct SlackedState
     jac_valid::Bool
     lu_cache::Any
     lu_pattern::Any
+    lu_valid::Bool
+    sparse_cache::Any
+    dense_work::Any
 end
 
 function SlackedState(m::IPMModel, x::Vector{Float64}, s::Vector{Float64}, mu::Float64)
@@ -72,6 +75,9 @@ function SlackedState(m::IPMModel, x::Vector{Float64}, s::Vector{Float64}, mu::F
         false,
         nothing,
         nothing,
+        false,
+        nothing,
+        nothing,
     )
     return st
 end
@@ -94,7 +100,369 @@ end
 
 function _invalidate_slacked_jacobian!(st::SlackedState)
     st.jac_valid = false
+    st.lu_valid = false
     return st
+end
+
+# Static sparse-layout cache for the evaluator-only slacked path (pure JuMP
+# models, all inequalities slacked). The Jacobian, symmetric Hessian and full
+# KKT structures are built once; each iteration scatters fresh evaluator
+# values into the existing CSC arrays without allocating or re-sorting.
+mutable struct _SlackedJumpCache
+    n::Int
+    mE::Int
+    mI::Int
+    N::Int
+    scale_snapshot::Vector{Float64}
+    obj_scale_snapshot::Float64
+    J::SparseMatrixCSC{Float64,Int}
+    jac_vals::Vector{Float64}
+    jac_pos::Vector{Int}
+    jac_scale::Vector{Float64}
+    j_const_pos::Vector{Int}
+    j_const_val::Vector{Float64}
+    H::SparseMatrixCSC{Float64,Int}
+    hvals::Vector{Float64}
+    w::Vector{Float64}
+    sigma::Vector{Float64}
+    h_pos1::Vector{Int}
+    h_pos2::Vector{Int}
+    sigma_h_pos::Vector{Int}
+    K::SparseMatrixCSC{Float64,Int}
+    H_to_K::Vector{Int}
+    j_to_K1::Vector{Int}
+    j_to_K2::Vector{Int}
+    sigma_K_pos::Vector{Int}
+    eq_K_pos::Vector{Int}
+    sl_K_pos::Vector{Int}
+    sol_buf::Vector{Float64}
+    res_buf::Vector{Float64}
+    corr_buf::Vector{Float64}
+end
+
+function _slacked_fast_cache_supported(m::IPMModel)
+    m.jump === nothing && return false
+    m.jump_obj || return false
+    m.n_jump_ineq == m.jump.nineq || return false
+    m.n_jump_eq == m.jump.neq || return false
+    length(m.nleqs) == (m.n_jump_eq > 0 ? 1 : 0) || return false
+    length(m.nlineqs) == (m.n_jump_ineq > 0 ? 1 : 0) || return false
+    isempty(m.setcons) || return false
+    isempty(m.relaxed_eqs) || return false
+    isempty(m.relaxed_ineqs) || return false
+    m.linAineq === nothing || return false
+    any(m.nlineq_barrier) && return false
+    return true
+end
+
+function _sparse_pattern_from_coords(
+    I::Vector{Int}, J::Vector{Int}, m::Int, n::Int
+)
+    if isempty(I)
+        return SparseMatrixCSC(m, n, ones(Int, n + 1), Int[], Float64[])
+    end
+    sp = sparse(I, J, ones(Float64, length(I)), m, n)
+    return SparseMatrixCSC(
+        m, n, copy(sp.colptr), copy(sp.rowval), zeros(Float64, length(sp.nzval)),
+    )
+end
+
+function _csc_lookup(colptr::Vector{Int}, rowval::Vector{Int}, r::Int, c::Int)
+    lo = colptr[c]
+    hi = colptr[c + 1] - 1
+    @inbounds while lo <= hi
+        mid = (lo + hi) >>> 1
+        rv = rowval[mid]
+        if rv == r
+            return mid
+        elseif rv < r
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return 0
+end
+
+function _build_slacked_jump_cache(m::IPMModel, st::SlackedState)
+    _slacked_fast_cache_supported(m) || return nothing
+    jm = m.jump
+    n, mE, mI = st.n, st.mE, st.mI
+    N = n + mE + mI
+    nlin = m.linAeq === nothing ? 0 : size(m.linAeq, 1)
+    eq_count = jm.neq + nlin
+    eq_count == mE || return nothing
+    jm.nineq == mI || return nothing
+    rowsbar = ineq_barrier_rows(m)
+    row_map = zeros(Int, jm.nineq + jm.neq)
+    @inbounds for i in 1:jm.neq
+        row_map[jm.nineq + i] = i
+    end
+    k = 0
+    @inbounds for i in 1:jm.nineq
+        rowsbar[i] && continue
+        k += 1
+        row_map[i] = eq_count + k
+    end
+    jr_jac, jc_jac = NonconvexCore.jump_jacobian_structure(jm)
+    JI = Int[]
+    JJ = Int[]
+    eval_jac_row = Vector{Int}(undef, length(jr_jac))
+    @inbounds for k in eachindex(jr_jac)
+        r_sl = row_map[jr_jac[k]]
+        eval_jac_row[k] = r_sl
+        r_sl == 0 && continue
+        push!(JI, r_sl)
+        push!(JJ, jc_jac[k])
+    end
+    if m.linAeq !== nothing
+        Ar = rowvals(m.linAeq)
+        @inbounds for col in 1:size(m.linAeq, 2)
+            for p in nzrange(m.linAeq, col)
+                push!(JI, jm.neq + Ar[p])
+                push!(JJ, col)
+            end
+        end
+    end
+    Jmat = _sparse_pattern_from_coords(JI, JJ, mE + mI, n)
+    sc = m.con_scale
+    scale_at = r -> (isempty(sc) ? 1.0 : sc[r])
+    jac_pos = zeros(Int, length(jr_jac))
+    jac_scale = ones(Float64, length(jr_jac))
+    @inbounds for k in eachindex(jr_jac)
+        r_sl = eval_jac_row[k]
+        r_sl == 0 && continue
+        jac_pos[k] = _csc_lookup(
+            Jmat.colptr, Jmat.rowval, r_sl, jc_jac[k]
+        )
+        jac_scale[k] = scale_at(r_sl)
+    end
+    j_const_pos = Int[]
+    j_const_val = Float64[]
+    if m.linAeq !== nothing
+        Ar = rowvals(m.linAeq)
+        Av = nonzeros(m.linAeq)
+        @inbounds for col in 1:size(m.linAeq, 2)
+            for p in nzrange(m.linAeq, col)
+                r_sl = jm.neq + Ar[p]
+                pos = _csc_lookup(Jmat.colptr, Jmat.rowval, r_sl, col)
+                push!(j_const_pos, pos)
+                push!(j_const_val, scale_at(r_sl) * Av[p])
+            end
+        end
+    end
+
+    HI = Int[]
+    HJ = Int[]
+    @inbounds for k in eachindex(jm.hess_rows)
+        a, b = jm.hess_rows[k], jm.hess_cols[k]
+        push!(HI, a)
+        push!(HJ, b)
+        if a != b
+            push!(HI, b)
+            push!(HJ, a)
+        end
+    end
+    @inbounds for i in 1:n
+        push!(HI, i)
+        push!(HJ, i)
+    end
+    Hmat = _sparse_pattern_from_coords(HI, HJ, n, n)
+    h_pos1 = zeros(Int, length(jm.hess_rows))
+    h_pos2 = zeros(Int, length(jm.hess_rows))
+    @inbounds for k in eachindex(jm.hess_rows)
+        a, b = jm.hess_rows[k], jm.hess_cols[k]
+        h_pos1[k] = _csc_lookup(Hmat.colptr, Hmat.rowval, a, b)
+        h_pos2[k] = a == b ? 0 : _csc_lookup(Hmat.colptr, Hmat.rowval, b, a)
+    end
+    sigma_h_pos = Int[]
+    @inbounds for i in 1:n
+        push!(sigma_h_pos, _csc_lookup(Hmat.colptr, Hmat.rowval, i, i))
+    end
+
+    KI = Int[]
+    KJ = Int[]
+    @inbounds for col in 1:n
+        for p in nzrange(Hmat, col)
+            push!(KI, Hmat.rowval[p])
+            push!(KJ, col)
+        end
+    end
+    @inbounds for col in 1:n
+        for p in nzrange(Jmat, col)
+            r = Jmat.rowval[p]
+            push!(KI, n + r)
+            push!(KJ, col)
+            push!(KI, col)
+            push!(KJ, n + r)
+        end
+    end
+    @inbounds for i in 1:(mE + mI)
+        push!(KI, n + i)
+        push!(KJ, n + i)
+    end
+    Kmat = _sparse_pattern_from_coords(KI, KJ, N, N)
+    H_to_K = zeros(Int, length(Hmat.nzval))
+    @inbounds for col in 1:n
+        for p in nzrange(Hmat, col)
+            H_to_K[p] = _csc_lookup(
+                Kmat.colptr, Kmat.rowval, Hmat.rowval[p], col
+            )
+        end
+    end
+    j_to_K1 = zeros(Int, length(Jmat.nzval))
+    j_to_K2 = zeros(Int, length(Jmat.nzval))
+    @inbounds for col in 1:n
+        for p in nzrange(Jmat, col)
+            r = Jmat.rowval[p]
+            j_to_K1[p] = _csc_lookup(Kmat.colptr, Kmat.rowval, n + r, col)
+            j_to_K2[p] = _csc_lookup(Kmat.colptr, Kmat.rowval, col, n + r)
+        end
+    end
+    sigma_K_pos = Int[]
+    @inbounds for i in 1:n
+        push!(sigma_K_pos, _csc_lookup(Kmat.colptr, Kmat.rowval, i, i))
+    end
+    eq_K_pos = Int[]
+    @inbounds for r in 1:mE
+        push!(eq_K_pos, _csc_lookup(Kmat.colptr, Kmat.rowval, n + r, n + r))
+    end
+    sl_K_pos = Int[]
+    @inbounds for i in 1:mI
+        push!(sl_K_pos, _csc_lookup(
+            Kmat.colptr, Kmat.rowval, n + mE + i, n + mE + i
+        ))
+    end
+    return _SlackedJumpCache(
+        n, mE, mI, N,
+        copy(m.con_scale), m.obj_scale,
+        Jmat, zeros(Float64, length(jr_jac)), jac_pos, jac_scale,
+        j_const_pos, j_const_val,
+        Hmat, zeros(Float64, length(jm.hess_rows)),
+        zeros(Float64, jm.nineq + jm.neq), zeros(Float64, n),
+        h_pos1, h_pos2, sigma_h_pos,
+        Kmat, H_to_K, j_to_K1, j_to_K2,
+        sigma_K_pos, eq_K_pos, sl_K_pos,
+        zeros(Float64, N), zeros(Float64, N), zeros(Float64, N),
+    )
+end
+
+function _get_slacked_jump_cache!(st::SlackedState, m::IPMModel)
+    cache = st.sparse_cache
+    if cache isa _SlackedJumpCache
+        if cache.scale_snapshot == m.con_scale &&
+            cache.obj_scale_snapshot == m.obj_scale &&
+            cache.n == st.n && cache.mE == st.mE && cache.mI == st.mI
+            return cache
+        end
+    end
+    cache = _build_slacked_jump_cache(m, st)
+    if cache === nothing
+        st.sparse_cache = nothing
+        return nothing
+    end
+    st.sparse_cache = cache
+    st.lu_cache = nothing
+    st.lu_pattern = nothing
+    st.lu_valid = false
+    st.jac_valid = false
+    return cache
+end
+
+function _update_slacked_jump_jacobian!(
+    cache::_SlackedJumpCache, m::IPMModel, st::SlackedState
+)
+    jm = m.jump
+    NonconvexCore.jump_jacobian!(jm, cache.jac_vals, st.x)
+    fill!(cache.J.nzval, 0.0)
+    @inbounds for k in eachindex(cache.jac_pos)
+        p = cache.jac_pos[k]
+        p == 0 && continue
+        cache.J.nzval[p] += cache.jac_scale[k] * cache.jac_vals[k]
+    end
+    @inbounds for k in eachindex(cache.j_const_pos)
+        cache.J.nzval[cache.j_const_pos[k]] += cache.j_const_val[k]
+    end
+    return cache.J
+end
+
+function _fill_slacked_jump_weights!(
+    cache::_SlackedJumpCache, m::IPMModel, st::SlackedState
+)
+    fill!(cache.w, 0.0)
+    jm = m.jump
+    sc = m.con_scale
+    @inbounds for i in 1:jm.nineq
+        sI = isempty(sc) ? 1.0 : sc[cache.mE + i]
+        cache.w[i] = st.lamI[i] * sI
+    end
+    @inbounds for i in 1:jm.neq
+        sE = isempty(sc) ? 1.0 : sc[i]
+        cache.w[jm.nineq + i] = st.lamE[i] * sE
+    end
+    return cache.w
+end
+
+function _update_slacked_jump_hessian!(
+    cache::_SlackedJumpCache, m::IPMModel, st::SlackedState, opts::IPMOptions
+)
+    jm = m.jump
+    _fill_slacked_jump_weights!(cache, m, st)
+    NonconvexCore.jump_hessian_lagrangian!(
+        jm, cache.hvals, st.x, m.jump_obj ? m.obj_scale : 0.0, cache.w
+    )
+    fill!(cache.H.nzval, 0.0)
+    @inbounds for k in eachindex(cache.h_pos1)
+        val = cache.hvals[k]
+        val == 0.0 && continue
+        cache.H.nzval[cache.h_pos1[k]] += val
+        p2 = cache.h_pos2[k]
+        p2 != 0 && (cache.H.nzval[p2] += val)
+    end
+    _slacked_sigma_x!(cache.sigma, st, m, opts)
+    @inbounds for i in 1:cache.n
+        cache.H.nzval[cache.sigma_h_pos[i]] += cache.sigma[i]
+    end
+    return cache.H
+end
+
+function _update_slacked_jump_kkt!(
+    cache::_SlackedJumpCache,
+    m::IPMModel,
+    st::SlackedState,
+    opts::IPMOptions,
+    δw::Float64,
+    δc_eq::Float64,
+    δc_sl::Float64,
+)
+    H = _update_slacked_jump_hessian!(cache, m, st, opts)
+    if !st.jac_valid || st.jac_x != st.x || st.Jsl_cache !== cache.J
+        _update_slacked_jump_jacobian!(cache, m, st)
+        st.Jsl_cache = cache.J
+        copyto!(st.jac_x, st.x)
+        st.jac_valid = true
+    end
+    J = cache.J
+    K = cache.K
+    fill!(K.nzval, 0.0)
+    @inbounds for k in eachindex(H.nzval)
+        K.nzval[cache.H_to_K[k]] = H.nzval[k]
+    end
+    @inbounds for k in eachindex(J.nzval)
+        val = J.nzval[k]
+        K.nzval[cache.j_to_K1[k]] = val
+        K.nzval[cache.j_to_K2[k]] = val
+    end
+    @inbounds for i in 1:cache.n
+        K.nzval[cache.sigma_K_pos[i]] += δw
+    end
+    @inbounds for r in 1:cache.mE
+        K.nzval[cache.eq_K_pos[r]] -= δc_eq
+    end
+    @inbounds for i in 1:cache.mI
+        K.nzval[cache.sl_K_pos[i]] -= δc_sl + st.s[i]^2 / st.mu
+    end
+    return K
 end
 
 # Cached sparse extended Jacobian for the current primal iterate: the
@@ -102,7 +470,13 @@ end
 # Newton solve all use the same Jacobian at a given x.
 function _slacked_jacobian_cached!(st::SlackedState, m::IPMModel)
     if !st.jac_valid || st.jac_x != st.x
-        st.Jsl_cache = _slacked_jacobian_sparse_any(m, st.x)
+        cache = _get_slacked_jump_cache!(st, m)
+        if cache !== nothing
+            _update_slacked_jump_jacobian!(cache, m, st)
+            st.Jsl_cache = cache.J
+        else
+            st.Jsl_cache = _slacked_jacobian_sparse_any(m, st.x)
+        end
         copyto!(st.jac_x, st.x)
         st.jac_valid = true
     end
@@ -404,9 +778,8 @@ function eval_slacked_cons!(
         g = zeros(jm.nineq + jm.neq)
         NonconvexCore.jump_constraint_values!(jm, g, x)
         nje > 0 && copyto!(view(cE, 1:jm.neq), view(g, (jm.nineq + 1):(jm.nineq + jm.neq)))
-        rowsbar = ineq_barrier_rows(m)
-        rows = [i for i in 1:jm.nineq if !rowsbar[i]]
-        nji > 0 && copyto!(view(cI, 1:length(rows)), view(g, rows))
+        pure_slacked_ineq = !any(m.nlineq_barrier) &&
+            length(m.nlineqs) == (nji > 0 ? 1 : 0)
         offset = nje + 1
         for c in m.nleqs[(nje > 0 ? 2 : 1):end]
             v = _vec(c(x))
@@ -419,14 +792,24 @@ function eval_slacked_cons!(
             mul!(view(cE, r), m.linAeq, x)
             view(cE, r) .-= m.linbeq
         end
-        offset = length(rows) + 1
-        for (k, c) in enumerate(m.nlineqs)
-            (nji > 0 ? k > 1 : true) && !m.nlineq_barrier[k] || continue
-            v = _vec(c(x))
-            d = length(v)
-            copyto!(view(cI, offset:(offset + d - 1)), v)
-            offset += d
+        cI_count = if pure_slacked_ineq
+            nji > 0 && copyto!(view(cI, 1:nji), view(g, 1:nji))
+            nji
+        else
+            rowsbar = ineq_barrier_rows(m)
+            rows = [i for i in 1:jm.nineq if !rowsbar[i]]
+            nji > 0 && copyto!(view(cI, 1:length(rows)), view(g, rows))
+            offset = length(rows) + 1
+            for (k, c) in enumerate(m.nlineqs)
+                (nji > 0 ? k > 1 : true) && !m.nlineq_barrier[k] || continue
+                v = _vec(c(x))
+                d = length(v)
+                copyto!(view(cI, offset:(offset + d - 1)), v)
+                offset += d
+            end
+            offset - 1
         end
+        offset = cI_count + 1
         if m.linAineq !== nothing && any(.!m.lin_ineq_barrier)
             mask = m.lin_ineq_barrier
             v = m.linAineq * x .- m.linbineq
@@ -479,55 +862,14 @@ end
 function assemble_slacked_jacobian!(st::SlackedState, m::IPMModel)
     _ensure_slacked_jacobian!(st)
     if m.jump !== nothing
-        # the evaluator's Jacobian in one pass for the JuMP rows (first in
-        # the layout), the native rows through their value_jacobian
-        # closures, in the dense layout [equality rows; linear-eq rows;
-        # slacked ineq rows; linear ineq rows] matching st.cE/st.cI and the
-        # λE/λI block split
-        jm = m.jump
-        nji, nje = m.n_jump_ineq, m.n_jump_eq
-        J = Matrix(NonconvexCore.jump_jacobian(jm, st.x))
-        row = 1
-        if nje > 0
-            copyto!(
-                view(st.J, row:(row + jm.neq - 1), :),
-                view(J, (jm.nineq + 1):(jm.nineq + jm.neq), :),
-            )
-            row += jm.neq
-        end
-        for c in m.nleqs[(nje > 0 ? 2 : 1):end]
-            d = getdim(c)
-            _, Jc = value_jacobian(c, st.x)
-            copyto!(view(st.J, row:(row + d - 1), :), Jc)
-            row += d
-        end
-        if m.linAeq !== nothing
-            copyto!(view(st.J, row:(row + size(m.linAeq, 1) - 1), :), Matrix(m.linAeq))
-            row += size(m.linAeq, 1)
-        end
-        rowsbar = ineq_barrier_rows(m)
-        rows = [i for i in 1:jm.nineq if !rowsbar[i]]
-        for i in rows
-            copyto!(view(st.J, row, :), view(J, i, :))
-            row += 1
-        end
-        for (k, c) in enumerate(m.nlineqs)
-            (nji > 0 ? k > 1 : true) && !m.nlineq_barrier[k] || continue
-            d = getdim(c)
-            _, Jc = value_jacobian(c, st.x)
-            copyto!(view(st.J, row:(row + d - 1), :), Jc)
-            row += d
-        end
-        if m.linAineq !== nothing && any(.!m.lin_ineq_barrier)
-            mask = m.lin_ineq_barrier
-            As = m.linAineq[.!mask, :]
-            copyto!(view(st.J, row:(row + size(As, 1) - 1), :), Matrix(As))
-            row += size(As, 1)
-        end
-        if !isempty(m.con_scale)
-            sc = m.con_scale
-            for r in 1:size(st.J, 1)
-                sc[r] == 1.0 || (view(st.J, r, :) .*= sc[r])
+        # scatter the cached sparse extended Jacobian into the dense buffer:
+        # avoids rebuilding/copying the evaluator's dense Jacobian and keeps
+        # the row scaling in one place
+        Jsl = _slacked_jacobian_cached!(st, m)
+        fill!(st.J, 0.0)
+        @inbounds for col in 1:size(Jsl, 2)
+            for p in nzrange(Jsl, col)
+                st.J[Jsl.rowval[p], col] = Jsl.nzval[p]
             end
         end
         return st.J
@@ -588,8 +930,7 @@ end
 # Bound-barrier Hessian diagonal Σx (type-aware). The curvature matches
 # the strict barrier in the strict regime and the bounded C¹ extension
 # (quadratic curvature mu/eps²) in the infeasible/extension regime.
-function _slacked_sigma_x(st::SlackedState, m::IPMModel, opts::IPMOptions)
-    σ = similar(st.x)
+function _slacked_sigma_x!(σ::AbstractVector, st::SlackedState, m::IPMModel, opts::IPMOptions)
     t = opts.barrier.box_type
     ε = 1e-6
     strict = m.strict[] || _slacked_strict_feasible(m, st.x, opts)
@@ -613,6 +954,10 @@ function _slacked_sigma_x(st::SlackedState, m::IPMModel, opts::IPMOptions)
     return σ
 end
 
+function _slacked_sigma_x(st::SlackedState, m::IPMModel, opts::IPMOptions)
+    return _slacked_sigma_x!(similar(st.x), st, m, opts)
+end
+
 # Second derivative of the bound barrier φ(x - d) w.r.t. x: φ''(x - d).
 function _scalar_barrier_second(; x0::Real, d::Real, mu::Real, type::Symbol)
     dist = type === :log ? abs(x0 - d) : abs(x0 - d)
@@ -634,6 +979,16 @@ function _assemble_slacked_hessian_dense!(
     n = st.n
     fill!(H, 0.0)
     if m.jump !== nothing
+        cache = _get_slacked_jump_cache!(st, m)
+        if cache !== nothing
+            Hsp = _update_slacked_jump_hessian!(cache, m, st, opts)
+            @inbounds for col in 1:size(Hsp, 2)
+                for p in nzrange(Hsp, col)
+                    H[Hsp.rowval[p], col] = Hsp.nzval[p]
+                end
+            end
+            return H
+        end
         _jump_slacked_lagrangian_hessian!(H, m, st.x, st.lamE, st.lamI; mu=st.mu, opts=opts)
     else
         try
@@ -918,14 +1273,242 @@ function _slacked_kkt_matrix_lu(
     return sparse(I, J, V, N, N)
 end
 
+function _umfpack_solve_buffered!(
+    st::SlackedState, cache::_SlackedJumpCache, F, K;
+    tol::Float64=1e-8,
+)
+    sol = cache.sol_buf
+    ok = try
+        ldiv!(sol, F, st.rhs)
+        true
+    catch
+        false
+    end
+    ok && all(isfinite, sol) || return false, Inf
+    res = cache.res_buf
+    mul!(res, K, sol)
+    @inbounds for i in eachindex(res)
+        res[i] = st.rhs[i] - res[i]
+    end
+    den = max(norm(st.rhs), 1.0)
+    rel = norm(res) / den
+    if rel > 1e-12 && rel < 1e-2
+        corr = cache.corr_buf
+        okr = try
+            ldiv!(corr, F, res)
+            true
+        catch
+            false
+        end
+        if okr
+            @inbounds for i in eachindex(sol)
+                sol[i] += corr[i]
+            end
+            mul!(res, K, sol)
+            @inbounds for i in eachindex(res)
+                res[i] = st.rhs[i] - res[i]
+            end
+            rel = norm(res) / den
+        end
+    end
+    if isfinite(rel) && rel <= tol
+        copyto!(st.sol, sol)
+        return true, rel
+    end
+    return false, rel
+end
+
+function _update_slacked_ldl_scaled!(cache::_SlackedJumpCache, K::SparseMatrixCSC)
+    N = cache.N
+    s = cache.ldl_s
+    @inbounds for i in 1:N
+        s[i] = sqrt(max(abs(K.nzval[cache.K_diag_pos[i]]), 1e-20))
+    end
+    A = cache.ldl_A
+    @inbounds for col in 1:N
+        for p in nzrange(A, col)
+            row = A.rowval[p]
+            A.nzval[p] = K.nzval[cache.ldl_K_pos[p]] / (s[row] * s[col])
+        end
+    end
+    return cache.ldl_S
+end
+
+function solve_slacked_kkt_ldl_cached!(
+    st::SlackedState, m::IPMModel, opts::IPMOptions;
+    δc_eq0::Float64=1e-12, δc_sl0::Float64=0.0, δw0::Float64=1e-10,
+)
+    _slacked_jacobian_cached!(st, m)
+    cache = _get_slacked_jump_cache!(st, m)
+    cache === nothing && return false
+    n, mE, mI = st.n, st.mE, st.mI
+    N = n + mE + mI
+    δc_eq = δc_eq0
+    δc_sl = δc_sl0
+    δw = δw0
+    K = _update_slacked_jump_kkt!(cache, m, st, opts, δw, δc_eq, δc_sl)
+    st.lu_valid = false
+    for trial in 1:20
+        _update_slacked_ldl_scaled!(cache, K)
+        F = cache.ldl_F
+        okf = try
+            LDLFactorizations.ldl_factorize!(cache.ldl_S, F)
+            true
+        catch
+            false
+        end
+        if okf
+            D = F.d
+            dmax = maximum(abs, D)
+            npos = count(>(1e-12 * dmax), D)
+            nneg = count(<(-1e-12 * dmax), D)
+            if npos == n && npos + nneg == N &&
+                minimum(abs, D) > _SPARSE_PIVOT_RATIO * dmax
+                s = cache.ldl_s
+                rhs_s = cache.res_buf
+                sols = cache.sol_buf
+                @inbounds for i in 1:N
+                    rhs_s[i] = st.rhs[i] / s[i]
+                end
+                _ldl_truncated_solve!(sols, F, rhs_s, 1e-14)
+                for _ in 1:2
+                    mul!(cache.corr_buf, cache.ldl_S, sols)
+                    @inbounds for i in 1:N
+                        cache.corr_buf[i] = rhs_s[i] - cache.corr_buf[i]
+                    end
+                    norm(cache.corr_buf) <= 1e-12 * max(norm(rhs_s), 1.0) &&
+                        break
+                    _ldl_truncated_solve!(
+                        cache.ldl_corr, F, cache.corr_buf, 1e-14
+                    )
+                    @inbounds for i in 1:N
+                        sols[i] += cache.ldl_corr[i]
+                    end
+                end
+                mul!(cache.corr_buf, cache.ldl_S, sols)
+                @inbounds for i in 1:N
+                    cache.corr_buf[i] -= rhs_s[i]
+                end
+                rel = norm(cache.corr_buf) / max(norm(rhs_s), 1.0)
+                if isfinite(rel) && rel <= 1e-8
+                    @inbounds for i in 1:N
+                        st.sol[i] = sols[i] / s[i]
+                    end
+                    opts.verbose && println(
+                        "  ldl KKT trial ", trial, " relres=", rel,
+                        " dw=", δw, " dc=", δc_eq, ",", δc_sl,
+                    )
+                    return true
+                end
+            end
+        end
+        δw_new = δw * 10.0
+        δc_eq_new = δc_eq * 10.0
+        δc_sl_new = max(δc_sl * 10.0, 1e-12)
+        dδw = δw_new - δw
+        dδc_eq = δc_eq_new - δc_eq
+        dδc_sl = δc_sl_new - δc_sl
+        @inbounds for i in 1:n
+            K.nzval[cache.sigma_K_pos[i]] += dδw
+        end
+        @inbounds for r in 1:mE
+            K.nzval[cache.eq_K_pos[r]] -= dδc_eq
+        end
+        @inbounds for i in 1:mI
+            K.nzval[cache.sl_K_pos[i]] -= dδc_sl
+        end
+        δw = δw_new
+        δc_eq = δc_eq_new
+        δc_sl = δc_sl_new
+    end
+    return false
+end
+
 function solve_slacked_kkt_lu_sparse!(
     st::SlackedState, m::IPMModel, opts::IPMOptions;
     δc_eq0::Float64=1e-12, δc_sl0::Float64=0.0, δw0::Float64=1e-10,
+    reuse_factorization::Bool=false,
 )
     n, mE, mI = st.n, st.mE, st.mI
     N = n + mE + mI
     Jsp = _slacked_jacobian_cached!(st, m)
     size(Jsp) == (mE + mI, n) || (Jsp = sparse(Matrix(Jsp)))
+    fast_cache = _get_slacked_jump_cache!(st, m)
+    if fast_cache !== nothing
+        if reuse_factorization && st.lu_valid && st.lu_cache !== nothing
+            ok_reuse, rel_reuse = _umfpack_solve_buffered!(
+                st, fast_cache, st.lu_cache, fast_cache.K
+            )
+            if ok_reuse
+                opts.verbose && println(
+                    "  lu KKT reuse relres=", rel_reuse
+                )
+                return true
+            end
+            opts.verbose && println(
+                "  lu KKT reuse rejected relres=", rel_reuse
+            )
+        end
+        δc_eq = δc_eq0
+        δc_sl = δc_sl0
+        δw = δw0
+        K = _update_slacked_jump_kkt!(
+            fast_cache, m, st, opts, δw, δc_eq, δc_sl
+        )
+        st.lu_valid = false
+        for trial in 1:20
+            pat = st.lu_pattern
+            pattern_ok = pat !== nothing && pat[1] == size(K, 1) &&
+                pat[2] == K.colptr && pat[3] == K.rowval
+            F = try
+                if pattern_ok && st.lu_cache !== nothing
+                    lu!(st.lu_cache, K; check=false, reuse_symbolic=true)
+                else
+                    Fnew = lu(K; check=false)
+                    st.lu_cache = Fnew
+                    st.lu_pattern = (size(K, 1), K.colptr, K.rowval)
+                    Fnew
+                end
+            catch
+                nothing
+            end
+            if F !== nothing
+                ok_sol, rel = _umfpack_solve_buffered!(st, fast_cache, F, K)
+                opts.verbose && println(
+                    "  lu KKT trial ", trial, " relres=", rel,
+                    " dw=", δw, " dc=", δc_eq, ",", δc_sl,
+                )
+                if ok_sol
+                    st.lu_valid = true
+                    return true
+                end
+            else
+                opts.verbose && println(
+                    "  lu KKT trial ", trial, " failed",
+                    " dw=", δw, " dc=", δc_eq, ",", δc_sl,
+                )
+            end
+            δw_new = δw * 10.0
+            δc_eq_new = δc_eq * 10.0
+            δc_sl_new = max(δc_sl * 10.0, 1e-12)
+            dδw = δw_new - δw
+            dδc_eq = δc_eq_new - δc_eq
+            dδc_sl = δc_sl_new - δc_sl
+            @inbounds for i in 1:n
+                K.nzval[fast_cache.sigma_K_pos[i]] += dδw
+            end
+            @inbounds for r in 1:mE
+                K.nzval[fast_cache.eq_K_pos[r]] -= dδc_eq
+            end
+            @inbounds for i in 1:mI
+                K.nzval[fast_cache.sl_K_pos[i]] -= dδc_sl
+            end
+            δw = δw_new
+            δc_eq = δc_eq_new
+            δc_sl = δc_sl_new
+        end
+        return false
+    end
     Hsp = _slacked_hessian_sparse_generic(m, st, opts)
     δc_eq = δc_eq0
     δc_sl = δc_sl0
@@ -1197,6 +1780,12 @@ end
 function _slacked_hessian_sparse_generic(
     m::IPMModel, st::SlackedState, opts::IPMOptions
 )
+    if m.jump !== nothing
+        cache = _get_slacked_jump_cache!(st, m)
+        if cache !== nothing
+            return _update_slacked_jump_hessian!(cache, m, st, opts)
+        end
+    end
     n = st.n
     Hsp = nothing
     if m.jump !== nothing
@@ -1330,14 +1919,29 @@ function solve_slacked_kkt_dense!(
     δc = δc0
     δw = 1e-10
     rhs0 = keep_rhs ? copy(st.rhs) : nothing
+    # assemble the blocks once; regularization retries only shift the
+    # diagonal blocks in place instead of reassembling the Jacobian/Hessian
+    assemble_slacked_kkt!(st, m, opts, δw, δc)
     for trial in 1:14
-        assemble_slacked_kkt!(st, m, opts, δw, δc)
+        if trial > 1
+            δw_new = max(δw * 100.0, 1e-4)
+            δc_new = δc * 10.0
+            dδw = δw_new - δw
+            dδc = δc_new - δc
+            @inbounds for i in 1:n
+                st.K[i, i] += dδw
+            end
+            @inbounds for i in 1:(st.mE + st.mI)
+                idx = n + i
+                st.K[idx, idx] -= dδc
+            end
+            δw = δw_new
+            δc = δc_new
+        end
         rhs0 === nothing || copyto!(st.rhs, rhs0)
         if _scaled_eigen_kkt_solve!(st, n)
             return true
         end
-        δc *= 10.0
-        δw = max(δw * 100.0, 1e-4)
     end
     return false
 end
@@ -1528,7 +2132,7 @@ function _slacked_soc!(
         ok = if n + mE + mI > 600 &&
             (_can_use_generic_sparse_kkt(m, opts; slacked=true) ||
              _can_use_sparse_kkt(m, opts; slacked=true))
-            solve_slacked_kkt_lu_sparse!(st, m, opts) ||
+            solve_slacked_kkt_lu_sparse!(st, m, opts; reuse_factorization=true) ||
                 solve_slacked_kkt_schur_sparse!(st, m, opts) ||
                 solve_slacked_kkt_sparse_generic!(st, m, opts) ||
                 solve_slacked_kkt_sparse!(st, m, opts) ||
@@ -1738,11 +2342,13 @@ end
 
 # Evaluate objective/barrier gradient/constraint residuals at st.x and
 # return the primal feasibility, stationarity, and gradient-scale measures.
-function _slacked_eval_residuals!(m::IPMModel, st::SlackedState, opts::IPMOptions)
+function _slacked_eval_residuals!(
+    m::IPMModel, st::SlackedState, opts::IPMOptions; cons_cached::Bool=false,
+)
     st.f = _aug_objective(m, st.x)
     m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
     slacked_barrier_gradient!(st.gf, m, st.x, st.s, st.mu, opts)
-    eval_slacked_cons!(st.cE, st.cI, m, st.x)
+    cons_cached || eval_slacked_cons!(st.cE, st.cI, m, st.x)
     primal_inf = if st.mI == NonconvexInteriorPoint.mI(m)
         # all inequalities are slacked: cE/cI already contain every constraint
         # value, just undo the constraint scaling for the raw violation measure
@@ -2037,11 +2643,13 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         ok = if mode === :direct
             if n + mE + mI > 600 && _can_use_generic_sparse_kkt(m, opts; slacked=true)
                 solve_slacked_kkt_lu_sparse!(st, m, opts) ||
+                    solve_slacked_kkt_ldl_cached!(st, m, opts) ||
                     solve_slacked_kkt_schur_sparse!(st, m, opts) ||
                     solve_slacked_kkt_sparse_generic!(st, m, opts) ||
                     solve_slacked_kkt_dense!(st, m, opts; keep_rhs=true)
             elseif n + mE + mI > 600 && _can_use_sparse_kkt(m, opts; slacked=true)
                 solve_slacked_kkt_lu_sparse!(st, m, opts) ||
+                    solve_slacked_kkt_ldl_cached!(st, m, opts) ||
                     solve_slacked_kkt_schur_sparse!(st, m, opts) ||
                     solve_slacked_kkt_sparse!(st, m, opts) ||
                     solve_slacked_kkt_dense!(st, m, opts; keep_rhs=true)
@@ -2151,6 +2759,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
             dφbar - ν * (sum(abs, st.cE) + sum(abs, st.cI .+ st.s))
         end
         accepted = false
+        cons_valid = false
         htype = false
         filter_rejection = false
         ub_rejections = 0
@@ -2181,6 +2790,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
             φt = slacked_barrier_value(m, xt, stt, st.mu, opts)
             if isfinite(φt) && all(>(0.0), stt)
                 θt = _slacked_filter_theta!(cE_trial, cI_trial, m, xt, stt)
+                cons_valid = true
                 β = opts.filter_beta
                 γ = opts.slacked_filter_gamma
                 ref_ok = θt < β * watchdog_theta ||
@@ -2237,6 +2847,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                     φbt = slacked_barrier_value(m, xt, stt, st.mu, opts)
                     if isfinite(φbt)
                         θt = _slacked_filter_theta!(cE_trial, cI_trial, m, xt, stt)
+                        cons_valid = true
                         pred = -α * dφbar
                         β = opts.filter_beta
                         γ = opts.slacked_filter_gamma
@@ -2287,6 +2898,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                         other_rejections += 1
                     end
                 else
+                    cons_valid = false
                     φ = slacked_merit(m, st, xt, stt, opts; ν=ν)
                     if isfinite(φ) && φ <= φ0 + 1e-4 * α * dφ
                         accepted = true
@@ -2321,6 +2933,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                                 theta_upper = theta_upper,
                                 theta_min = theta_min,
                             ) : nothing
+                        cons_valid = false
                         ok, αsoc, htype_soc = _slacked_soc!(
                             st, m, opts, ν, φ0, dφ, α0,
                             dx, ds, dlam, xt, stt, h_trial, cE_trial, cI_trial;
@@ -2516,8 +3129,17 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # relax_bounds_around)
         _relax_bounds_around!(m, st.x, st.mu)
         # recompute residuals at the accepted point before the μ update
-        # (never mix pre-step primal/stationarity values with post-step duals)
-        primal_inf, dual_inf, scale = _slacked_eval_residuals!(m, st, opts)
+        # (never mix pre-step primal/stationarity values with post-step duals);
+        # a normal filter trial already evaluated cE/cI at this exact x.
+        if cons_valid
+            copyto!(st.cE, cE_trial)
+            copyto!(st.cI, cI_trial)
+            primal_inf, dual_inf, scale = _slacked_eval_residuals!(
+                m, st, opts; cons_cached=true
+            )
+        else
+            primal_inf, dual_inf, scale = _slacked_eval_residuals!(m, st, opts)
+        end
 
         # --- μ update (Ipopt Eq. 7, the Uno/Ipopt scalings) with a
         # stagnation escape ---
@@ -2544,18 +3166,38 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # decreases (Uno's force_barrier_parameter_decrease)
         mu_before = st.mu
         if E_mu <= opts.theta_mu * st.mu
-            # NOTE: the WB while-form (μ can drop several times per
-            # iteration once E_μ is tiny, recomputing the centrality) goes
-            # here with the filter line search (WB gap 5); the exact-penalty
-            # Armijo cannot follow the multi-drop steps and loosens the
-            # endgame. Single decrease for now.
-            st.mu = max(
-                opts.mu_min,
-                min(
-                    opts.mu_linear_decrease_factor * st.mu,
-                    st.mu^opts.mu_superlinear_decrease_power,
-                ),
-            )
+            if opts.line_search === :filter
+                # WB while-form: drop μ multiple times when the quality-
+                # function error is already tiny, recomputing the centrality
+                # error after each drop.
+                while true
+                    mu_next = max(
+                        opts.mu_min,
+                        min(
+                            opts.mu_linear_decrease_factor * st.mu,
+                            st.mu^opts.mu_superlinear_decrease_power,
+                        ),
+                    )
+                    mu_next < st.mu || break
+                    st.mu = mu_next
+                    centrality = isempty(st.lamI) ? 0.0 :
+                        maximum(abs, st.lamI .* st.s .- st.mu)
+                    E_mu = max(
+                        dual_inf / sc_stat, primal_inf, centrality / sc_comp
+                    )
+                    st.mu <= opts.mu_min && break
+                    E_mu <= opts.theta_mu * st.mu || break
+                end
+            else
+                # the exact-penalty Armijo path cannot follow multiple drops
+                st.mu = max(
+                    opts.mu_min,
+                    min(
+                        opts.mu_linear_decrease_factor * st.mu,
+                        st.mu^opts.mu_superlinear_decrease_power,
+                    ),
+                )
+            end
         elseif E_mu <= 1e-3 ||
             primal_inf <= 100 * opts.tol ||
             (stagnant && primal_inf <= 1e-3)

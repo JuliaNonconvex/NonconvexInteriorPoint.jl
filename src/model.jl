@@ -604,7 +604,14 @@ end
 # rejects the trial point instead of throwing.
 function _aug_objective(m::IPMModel, x::AbstractVector)
     f = try
-        m.obj === nothing ? 0.0 : m.obj(x)::Real
+        if m.jump !== nothing && m.jump_obj
+            # evaluator objective value without flattening/unflattening the
+            # JuMP variable dictionary on every line-search evaluation
+            m.jump.objective_sign *
+                NonconvexCore.jump_objective_value(m.jump, x)
+        else
+            m.obj === nothing ? 0.0 : m.obj(x)::Real
+        end
     catch e
         (e isa DomainError || e isa PosDefException || e isa ArgumentError) &&
             return Inf
