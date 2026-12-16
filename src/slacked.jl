@@ -2426,6 +2426,13 @@ end
 const _LSQ_MAX_NORM = 1e3
 const _LSQ_DUAL_REG = 1e-8
 const _K_SIGMA = 1e10
+# The slacked formulation absorbs inequalities through its slacks, so the
+# pre-barrier stage only needs to move the iterate into a reasonable basin.
+# Running it to the generic 200-iteration feasibility polish tries to make all
+# slacked inequalities strictly feasible with a 1e-6 tolerance, which is both
+# unnecessary and very expensive on large AC-OPF cases; cap the slacked stage
+# budget (a user-provided smaller feasibility_max_iter is still honored).
+const _SLACKED_STAGE_MAX_ITER = 50
 
 function _lsq_multipliers!(st::SlackedState, m::IPMModel, opts::IPMOptions)
     n, mE, mI = st.n, st.mE, st.mI
@@ -2875,7 +2882,11 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     # still benefit from a pre-barrier feasibility push)
     if !_strictly_feasible_zone(m, x)
         opts.verbose && println("feasibility stage: restoring feasibility")
-        _feasibility_stage!(m, x, opts; slacked=true, deadline=t0 + opts.max_time)
+        _feasibility_stage!(
+            m, x, opts; slacked=true,
+            max_iter=min(opts.feasibility_max_iter, _SLACKED_STAGE_MAX_ITER),
+            deadline=t0 + opts.max_time,
+        )
     end
     _push_slacked_to_interior!(m, x)
     if opts.line_search === :filter && opts.function_scaling
