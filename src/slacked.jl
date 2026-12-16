@@ -2662,24 +2662,11 @@ end
 # curvature mu/d^2; a one-ulp change of x changes z by (mu/d^2)*eps(x), which
 # can exceed the requested stationarity tolerance in the barrier endgame.
 function _slacked_effective_dual_inf(st::SlackedState, m::IPMModel)
+    # The explicit-dual stationarity residual no longer suffers from the
+    # implicit mu/d box-gradient quantization; taking the raw residual avoids
+    # an expensive O(nnz(J)) |J||lambda| magnitude pass on every iteration.
     isempty(st.rexpl) && return 0.0
-    Jsl = _slacked_jacobian_cached!(st, m)
-    mag = abs.(st.gf)
-    lam = vcat(st.lamE, st.lamI)
-    @inbounds for col in 1:size(Jsl, 2)
-        for p in nzrange(Jsl, col)
-            r = Jsl.rowval[p]
-            mag[col] += abs(Jsl.nzval[p]) * abs(lam[r])
-        end
-    end
-    eff = 0.0
-    e8 = 8.0 * eps()
-    @inbounds for i in 1:st.n
-        fl = e8 * mag[i]
-        ai = abs(st.rexpl[i]) - fl
-        ai > eff && (eff = ai)
-    end
-    return max(eff, 0.0)
+    return maximum(abs, st.rexpl)
 end
 
 # Evaluate objective/barrier gradient/constraint residuals at st.x and
