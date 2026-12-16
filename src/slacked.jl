@@ -92,15 +92,19 @@ end
 function _init_slacked_box_duals!(st::SlackedState, m::IPMModel)
     fill!(st.zL, 0.0)
     fill!(st.zU, 0.0)
+    # IPOPT/Uno initialize bound multipliers with a default multiplier of 1
+    # rather than mu/d. The initial Newton Hessian z/d is then O(1/d),
+    # preventing enormous steps for linear-cost variables whose barrier
+    # curvature mu/d^2 is tiny.
     @inbounds for i in 1:st.n
         m.fixed_bounds[i] && continue
         if isfinite(m.xl[i])
             d = st.x[i] - m.xl[i]
-            d > 0.0 && (st.zL[i] = st.mu / d)
+            d > 0.0 && (st.zL[i] = 1.0)
         end
         if isfinite(m.xu[i])
             d = m.xu[i] - st.x[i]
-            d > 0.0 && (st.zU[i] = st.mu / d)
+            d > 0.0 && (st.zU[i] = 1.0)
         end
     end
     return st
