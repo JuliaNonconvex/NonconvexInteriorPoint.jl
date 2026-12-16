@@ -2826,7 +2826,7 @@ function _slacked_filter_acceptable(
     γ::Float64,
 )
     @inbounds for (θj, φj) in filter
-        (θ < β * θj || φ < φj - γ * θj) || return false
+        (θ <= β * θj || φ <= φj - γ * θj) || return false
     end
     return true
 end
@@ -2957,8 +2957,10 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     dual_inf = Inf
     scale = 1.0
     last_proj_iter = -100
+    force_mu_decrease = false
 
     for iter in 1:opts.max_iter
+        force_mu_decrease = false
         if time() - t0 > opts.max_time
             return _slacked_final_result(
                 m, st, :time_limit, iter, opts; reason=:time_limit
@@ -3234,8 +3236,9 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                 primal_inf, dual_inf, scale = _slacked_eval_residuals!(m, st, opts)
                 continue
             end
-        elseif tiny_dir && primal_inf <= 1e-4
-            # tiny direction: accept the full step unchecked (IPOPT)
+        elseif tiny_dir
+            # tiny direction: accept the full step unchecked (IPOPT/MadNLP)
+            # and force one barrier decrease at the end of the iteration.
             xt .= st.x .+ α0 .* dx
             stt .= st.s .+ α0 .* ds
             _relax_bounds_around!(m, xt, st.mu)
@@ -3244,6 +3247,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                 α = α0
                 accepted = true
                 shortened_iterations = 0
+                force_mu_decrease = true
             end
         end
         if !accepted
@@ -3284,9 +3288,12 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                                         merit_ok = false
                                     end
                                 end
-                                if merit_ok && θ_cur > 0.0 &&
-                                    (θt < β * θ_cur ||
-                                     φbt < φbar_cur - γ * θ_cur)
+                                θ_ok = θt <=
+                                    β * θ_cur + 10 * eps() * abs(θ_cur)
+                                φ_ok = φbt <=
+                                    φbar_cur - γ * θ_cur +
+                                    10 * eps() * abs(φbar_cur)
+                                if merit_ok && θ_cur > 0.0 && (θ_ok || φ_ok)
                                     if _slacked_filter_acceptable(
                                         slacked_filter, θt, φbt, β, γ
                                     )
@@ -3315,12 +3322,15 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                 end
                 if α == α0 && mode === :direct
                     if is_filter
-                        # cE_trial/cI_trial were just evaluated for the trial
+                        # cE_trial/cI_trial were just evaluated for the trial;
+                        # trigger SOC on failure to reduce the filter
+                        # infeasibility (MadNLP/IPOPT), not the inf-norm.
                         h_trial = max(
                             isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
                             isempty(cI_trial) ? 0.0 :
                             maximum(abs, cI_trial .+ stt; init=0.0),
                         )
+                        soc_trigger = isfinite(φbt) && θt >= θ_cur
                     else
                         eval_slacked_cons!(cE_trial, cI_trial, m, xt)
                         h_trial = max(
@@ -3328,8 +3338,9 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                             isempty(cI_trial) ? 0.0 :
                             maximum(abs, cI_trial .+ stt; init=0.0),
                         )
+                        soc_trigger = h_trial >= h0
                     end
-                    if h_trial >= h0
+                    if soc_trigger
                         sol0 = copy(st.sol)
                         rhs0 = copy(st.rhs)
                         ctx = is_filter ?
@@ -3585,7 +3596,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # Uno/IPOPT Eq. 7 barrier update: while E_mu <= k_epsilon * mu, drop
         # mu by min(k_mu*mu, mu^theta_mu), recomputing the centrality error.
         mu_before = st.mu
-        if E_mu <= opts.barrier_k_epsilon * st.mu
+        if force_mu_decrease || E_mu <= opts.barrier_k_epsilon * st.mu
             if opts.line_search === :filter
                 while true
                     mu_next = max(
