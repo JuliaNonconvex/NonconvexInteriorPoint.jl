@@ -201,11 +201,6 @@ function _mumps_initialize!(ws::_MumpsWorkspace)
     ws.analyzed = true
     info1 = Int(collect(_mumps_get(Ptr{UInt8}(pointer(ws.buf)), :info))[1])
     info1 >= 0 || throw(ErrorException("MUMPS symbolic analysis failed (info=$info1)"))
-    # recompute scaling before numerical factorizations
-    ptr = Ptr{UInt8}(pointer(ws.buf))
-    icntl = collect(_mumps_get(ptr, :icntl))
-    icntl[8] = 8
-    _mumps_set!(ptr, :icntl, Tuple(icntl))
     return ws
 end
 

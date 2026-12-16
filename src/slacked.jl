@@ -2637,12 +2637,12 @@ function _slacked_multiplier_scales(st::SlackedState, m::IPMModel)
         if isfinite(m.xl[i])
             nbox += 1
             d = st.x[i] - m.xl[i]
-            d > 0.0 && (box += st.mu / d)
+            d > 0.0 && (box += st.zL[i] > 0.0 ? st.zL[i] : st.mu / d)
         end
         if isfinite(m.xu[i])
             nbox += 1
             d = m.xu[i] - st.x[i]
-            d > 0.0 && (box += st.mu / d)
+            d > 0.0 && (box += st.zU[i] > 0.0 ? st.zU[i] : st.mu / d)
         end
     end
     stat_total = max(1, nbox + st.mE + 2 * st.mI)
@@ -2657,7 +2657,39 @@ function _slacked_complementarity_error(st::SlackedState, m::IPMModel)
     @inbounds for i in eachindex(st.lamI)
         comp = max(comp, abs(st.lamI[i] * st.s[i]))
     end
+    @inbounds for i in 1:st.n
+        m.fixed_bounds[i] && continue
+        if isfinite(m.xl[i])
+            d = st.x[i] - m.xl[i]
+            d > 0.0 && st.zL[i] > 0.0 && (comp = max(comp, abs(st.zL[i] * d)))
+        end
+        if isfinite(m.xu[i])
+            d = m.xu[i] - st.x[i]
+            d > 0.0 && st.zU[i] > 0.0 && (comp = max(comp, abs(st.zU[i] * d)))
+        end
+    end
     return comp
+end
+
+# IPOPT/MadNLP centrality error: complementarity products shifted by mu for
+# all slacked rows and explicit variable bounds.
+function _slacked_centrality_error(st::SlackedState, m::IPMModel, mu::Float64)
+    cent = isempty(st.lamI) ? 0.0 :
+        maximum(i -> abs(st.lamI[i] * st.s[i] - mu), eachindex(st.lamI); init = 0.0)
+    @inbounds for i in 1:st.n
+        m.fixed_bounds[i] && continue
+        if isfinite(m.xl[i])
+            d = st.x[i] - m.xl[i]
+            d > 0.0 && st.zL[i] > 0.0 &&
+                (cent = max(cent, abs(st.zL[i] * d - mu)))
+        end
+        if isfinite(m.xu[i])
+            d = m.xu[i] - st.x[i]
+            d > 0.0 && st.zU[i] > 0.0 &&
+                (cent = max(cent, abs(st.zU[i] * d - mu)))
+        end
+    end
+    return cent
 end
 
 # Componentwise stationarity residual after removing the floating-point
@@ -3545,7 +3577,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         nlb = count(i -> !m.fixed_bounds[i] && isfinite(m.xl[i]), 1:m.n)
         nub = count(i -> !m.fixed_bounds[i] && isfinite(m.xu[i]), 1:m.n)
         sc_stat, sc_comp = _slacked_multiplier_scales(st, m)
-        centrality = isempty(st.lamI) ? 0.0 : maximum(abs, st.lamI .* st.s .- st.mu)
+        centrality = _slacked_centrality_error(st, m, st.mu)
         dual_eff = _slacked_effective_dual_inf(st, m)
         E_mu = max(dual_eff / sc_stat, primal_inf, centrality / sc_comp)
         stagnant = st.last_E <= 1.1 * E_mu
@@ -3565,8 +3597,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                     )
                     mu_next < st.mu || break
                     st.mu = mu_next
-                    centrality = isempty(st.lamI) ? 0.0 :
-                        maximum(abs, st.lamI .* st.s .- st.mu)
+                    centrality = _slacked_centrality_error(st, m, st.mu)
                     E_mu = max(
                         dual_eff / sc_stat, primal_inf, centrality / sc_comp
                     )
