@@ -38,6 +38,7 @@ mutable struct SlackedState
     rhs::Vector{Float64}
     sol::Vector{Float64}
     rstat::Vector{Float64}
+    rexpl::Vector{Float64} # explicit-dual stationarity residual
     Jsl_cache::Any
     jac_x::Vector{Float64}
     jac_valid::Bool
@@ -73,6 +74,7 @@ function SlackedState(m::IPMModel, x::Vector{Float64}, s::Vector{Float64}, mu::F
         zeros(0, 0),
         zeros(N),
         zeros(N),
+        zeros(n),
         zeros(n),
         nothing,
         zeros(n),
@@ -2660,7 +2662,7 @@ end
 # curvature mu/d^2; a one-ulp change of x changes z by (mu/d^2)*eps(x), which
 # can exceed the requested stationarity tolerance in the barrier endgame.
 function _slacked_effective_dual_inf(st::SlackedState, m::IPMModel)
-    isempty(st.rstat) && return 0.0
+    isempty(st.rexpl) && return 0.0
     Jsl = _slacked_jacobian_cached!(st, m)
     mag = abs.(st.gf)
     lam = vcat(st.lamE, st.lamI)
@@ -2673,20 +2675,8 @@ function _slacked_effective_dual_inf(st::SlackedState, m::IPMModel)
     eff = 0.0
     e8 = 8.0 * eps()
     @inbounds for i in 1:st.n
-        h = 0.0
-        if !m.fixed_bounds[i]
-            if isfinite(m.xl[i])
-                d = st.x[i] - m.xl[i]
-                d > 0.0 && (h += st.mu / (d * d))
-            end
-            if isfinite(m.xu[i])
-                d = m.xu[i] - st.x[i]
-                d > 0.0 && (h += st.mu / (d * d))
-            end
-        end
         fl = e8 * mag[i]
-        h > 0.0 && (fl += h * eps(abs(st.x[i])))
-        ai = abs(st.rstat[i]) - fl
+        ai = abs(st.rexpl[i]) - fl
         ai > eff && (eff = ai)
     end
     return max(eff, 0.0)
@@ -2743,7 +2733,8 @@ function _slacked_eval_residuals!(
     end
     rstat = st.rstat
     _slacked_stationarity!(rstat, m, st)
-    dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
+    _slacked_stationarity_explicit!(st.rexpl, m, st, opts)
+    dual_inf = isempty(st.rexpl) ? 0.0 : maximum(abs, st.rexpl)
     scale = max(1.0, isempty(st.gf) ? 0.0 : maximum(abs, st.gf))
     return primal_inf, dual_inf, scale
 end
