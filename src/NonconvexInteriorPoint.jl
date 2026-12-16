@@ -34,6 +34,8 @@ import NonconvexCore: Workspace, optimize!
 using LinearAlgebra
 using SparseArrays
 using LDLFactorizations: LDLFactorizations
+using MUMPS_seq_jll
+using OpenBLAS32_jll
 using Random
 using Zygote: Zygote
 using Krylov: Krylov
@@ -46,6 +48,7 @@ export IPMAlg, IPMOptions, IPMResult, IPMEvaluationSelection, BarrierSelection
 
 include("options.jl")
 include("result.jl")
+include("mumps.jl")
 include("ad.jl")
 include("model.jl")
 include("barrier.jl")
@@ -55,5 +58,13 @@ include("jump.jl")
 include("line_search.jl")
 include("slacked.jl")
 include("workspace.jl")
+
+function __init__()
+    # MUMPS calls LP64 BLAS/LAPACK symbols; Julia's default OpenBLAS is ILP64.
+    try
+        BLAS.lbt_forward(OpenBLAS32_jll.libopenblas)
+    catch
+    end
+end
 
 end # module

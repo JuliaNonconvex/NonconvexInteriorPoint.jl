@@ -175,9 +175,15 @@ Options for [`IPMAlg`](@ref), constructed with keyword arguments
   `restoration_prox_weight::Real = 1e-8`,
   `restoration_reduction_factor::Real = 0.9`: elastic feasibility
   restoration parameters used when the slacked filter line search fails.
-- `projected_dual_factor::Real = 100.0`,
-  `projected_dual_tolerance::Real = 1e-4`: acceptance multiplier and absolute
+- `projected_dual_factor::Real = 10.0`,
+  `projected_dual_tolerance::Real = 1e-6`: acceptance multiplier and absolute
   floor for the projected-stationarity fallback certificate.
+- `barrier_k_epsilon::Real = 10.0`,
+  `barrier_update_fraction::Real = 10.0`: IPOPT/Uno barrier-update quality
+  threshold `E_mu <= k_epsilon * mu` and terminal barrier floor
+  `max(mu_min, tol / update_fraction)`.
+- `line_search_gamma_alpha::Real = 0.05`: minimum filter line-search step
+  factor (IPOPT/Uno `gamma_alpha`).
 - `function_scaling::Bool = true`: enable IPOPT-style gradient-based
   objective/constraint scaling on the pure evaluator slacked filter path.
 - `scale_duals_with_step_length::Bool = true`: scale the constraint-dual
@@ -267,6 +273,9 @@ struct IPMOptions
     restoration_reduction_factor::Float64
     projected_dual_factor::Float64
     projected_dual_tolerance::Float64
+    barrier_k_epsilon::Float64
+    barrier_update_fraction::Float64
+    line_search_gamma_alpha::Float64
 end
 function IPMOptions(;
     tol::Real=1e-8,
@@ -332,8 +341,11 @@ function IPMOptions(;
     restoration_max_iter::Integer=50,
     restoration_prox_weight::Real=1e-8,
     restoration_reduction_factor::Real=0.9,
-    projected_dual_factor::Real=100.0,
-    projected_dual_tolerance::Real=1e-4,
+    projected_dual_factor::Real=10.0,
+    projected_dual_tolerance::Real=1e-6,
+    barrier_k_epsilon::Real=10.0,
+    barrier_update_fraction::Real=10.0,
+    line_search_gamma_alpha::Real=0.05,
 )
     linear_solver in (:auto, :direct, :krylov) ||
         throw(ArgumentError("linear_solver must be :auto, :direct or :krylov"))
@@ -408,6 +420,9 @@ function IPMOptions(;
         Float64(restoration_reduction_factor),
         Float64(projected_dual_factor),
         Float64(projected_dual_tolerance),
+        Float64(barrier_k_epsilon),
+        Float64(barrier_update_fraction),
+        Float64(line_search_gamma_alpha),
     )
 end
 
