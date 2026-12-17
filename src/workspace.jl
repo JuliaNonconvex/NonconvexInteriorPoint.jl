@@ -71,7 +71,27 @@ function optimize!(workspace::IPMWorkspace)
     res = if opts.slacks || any_ineq_slacked(m)
         _ipm_solve_slacked!(m, opts, workspace.x0)
     elseif opts.inner === nothing
-        _ipm_solve!(m, opts; x0=workspace.x0)
+        r1 = _ipm_solve!(m, opts; x0=workspace.x0)
+        # A terminal-μ stall with a large projected-dual residual can be a
+        # basin/local-active-set artifact: restarting the barrier from the
+        # returned point with a fresh μ_init (and the feasibility stage
+        # disabled) often recovers the better branch without changing the
+        # final unslacked barrier semantics.
+        if r1 isa IPMResult && r1.status !== :converged && r1.status !== :time_limit &&
+            !isempty(r1.minimizer)
+            remaining = opts.max_time - (time() - t0)
+            if remaining > 1.0
+                r2 = _ipm_solve!(
+                    m, opts; x0=r1.minimizer, skip_feasibility=true,
+                    max_time_budget=remaining,
+                )
+                if r2 isa IPMResult &&
+                    (r2.status === :converged || r2.minimum <= r1.minimum)
+                    r1 = r2
+                end
+            end
+        end
+        r1
     else
         _ipm_solve_inner!(m, opts, workspace.x0)
     end
@@ -1261,7 +1281,11 @@ function _lsq_equality_multipliers!(st::IPMState, m::IPMModel, opts::IPMOptions)
     return st
 end
 
-function _ipm_solve!(m::IPMModel, opts::IPMOptions; x0::Vector{Float64}=m.x0)
+function _ipm_solve!(
+    m::IPMModel, opts::IPMOptions;
+    x0::Vector{Float64}=m.x0, skip_feasibility::Bool=false,
+    max_time_budget::Float64=opts.max_time,
+)
     _reset_function_scaling!(m)
     _reset_bounds!(m)
     m.strict[] = false
@@ -1290,9 +1314,9 @@ function _ipm_solve!(m::IPMModel, opts::IPMOptions; x0::Vector{Float64}=m.x0)
         )
     end
     # feasibility stage for infeasible starts (inequalities/bounds/equalities)
-    if !_strictly_feasible_zone(m, x)
+    if !skip_feasibility && !_strictly_feasible_zone(m, x)
         opts.verbose && println("feasibility stage: restoring feasibility")
-        _feasibility_stage!(m, x, opts; deadline=t0 + opts.max_time)
+        _feasibility_stage!(m, x, opts; deadline=t0 + max_time_budget)
     end
     st = IPMState(m, x, opts.mu_init)
     _lsq_equality_multipliers!(st, m, opts)
@@ -1309,7 +1333,7 @@ function _ipm_solve!(m::IPMModel, opts::IPMOptions; x0::Vector{Float64}=m.x0)
     fhist = fill(Inf, 5)
 
     for iter in 1:opts.max_iter
-        if time() - t0 > opts.max_time
+        if time() - t0 > max_time_budget
             return _final_result(m, st, :time_limit, iter, opts)
         end
         # inner Newton: solve the barrier problem at st.mu
@@ -1320,7 +1344,7 @@ function _ipm_solve!(m::IPMModel, opts::IPMOptions; x0::Vector{Float64}=m.x0)
         prev_f = st.f
         inner_stalled = false
         for _ in 1:opts.inner_max_iter
-            if time() - t0 > opts.max_time
+            if time() - t0 > max_time_budget
                 return _final_result(m, st, :time_limit, iter, opts)
             end
             status, kkt_inf, primal_inf = _newton_barrier_step!(m, st, opts, mode, xt)
