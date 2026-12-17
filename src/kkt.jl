@@ -167,7 +167,8 @@ end
 # semantics to `_scalar_barrier_objective`, reading all constraint values
 # from the shared evaluator in one pass.
 function _jump_scalar_barrier_value(
-    m::IPMModel, x::AbstractVector, mu::Float64, opts::IPMOptions
+    m::IPMModel, x::AbstractVector, mu::Float64, opts::IPMOptions;
+    gvals::Union{Nothing,AbstractVector}=nothing,
 )
     sel = opts.barrier
     jm = m.jump
@@ -192,8 +193,13 @@ function _jump_scalar_barrier_value(
         isfinite(f) || return Inf
         f
     end
-    g = zeros(jm.nineq + jm.neq)
-    NonconvexCore.jump_constraint_values!(jm, g, x)
+    g = if gvals === nothing
+        gg = zeros(jm.nineq + jm.neq)
+        NonconvexCore.jump_constraint_values!(jm, gg, x)
+        gg
+    else
+        gvals
+    end
     rowsbar = ineq_barrier_rows(m)
     # native inequality values (masked: barriered rows only)
     native_vals = vcat(
@@ -466,6 +472,11 @@ function barrier_gradient!(
     g::AbstractVector, m::IPMModel, x::AbstractVector, mu::Float64, opts::IPMOptions
 )
     if m.jump !== nothing
+        cache = m.kkt_cache
+        if cache isa SparseKKTCache && cache.scratch_jm === m.jump &&
+            _can_fast_jump_merit(m, opts)
+            return _jump_barrier_gradient_cached!(g, m, x, mu, opts, cache)
+        end
         return _jump_barrier_gradient!(g, m, x, mu, opts)
     end
     # objective part (pullback-based scalar differentiation)
@@ -858,6 +869,186 @@ mutable struct SparseKKTCache
     mumps_eq_diag::Vector{Int}
     mumps_ws::Any
     mumps_valid::Bool
+    # Reusable evaluator and MUMPS scratch buffers (built lazily on the
+    # unslacked sparse path).
+    scratch_jm::Any
+    mu_w::Vector{Float64}
+    r1_w::Vector{Float64}
+    gvals::Vector{Float64}
+    hvals::Vector{Float64}
+    Jmat::Any
+    Jtmat::Any
+    jac_vals::Vector{Float64}
+    jac_pos::Vector{Int}
+    Jt_map::Vector{Int}
+    mumps_sol::Vector{Float64}
+    mumps_res::Vector{Float64}
+    mumps_corr::Vector{Float64}
+    jac_x::Vector{Float64}
+    jac_valid::Bool
+    grad_w::Vector{Float64}
+    barrier_rows::Vector{Bool}
+    h_pos1::Vector{Int}
+    h_pos2::Vector{Int}
+    rank_off::Vector{Int}
+    rank_pos::Vector{Int}
+    eq_src::Vector{Int}
+    eq_pos1::Vector{Int}
+    eq_pos2::Vector{Int}
+    Kbuf::Any
+end
+
+function _fixed_sparse_pattern(I::Vector{Int}, J::Vector{Int}, rows::Int, cols::Int)
+    if isempty(I)
+        return SparseMatrixCSC(
+            rows, cols, ones(Int, cols + 1), Int[], Float64[]
+        )
+    end
+    return sparse(I, J, ones(Float64, length(I)), rows, cols)
+end
+
+function _csc_pos(colptr::Vector{Int}, rowval::Vector{Int}, r::Int, c::Int)
+    lo = colptr[c]
+    hi = colptr[c + 1] - 1
+    @inbounds while lo <= hi
+        mid = (lo + hi) >>> 1
+        rv = rowval[mid]
+        if rv == r
+            return mid
+        elseif rv < r
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return 0
+end
+
+function _ensure_sparse_kkt_scratch!(cache::SparseKKTCache, m::IPMModel)
+    jm = m.jump
+    jm === nothing && return cache
+    if cache.scratch_jm === jm
+        return cache
+    end
+    nineq, neq = jm.nineq, jm.neq
+    cache.mu_w = zeros(Float64, nineq + neq)
+    cache.r1_w = zeros(Float64, nineq + neq)
+    cache.gvals = zeros(Float64, nineq + neq)
+    cache.hvals = zeros(Float64, length(jm.hess_rows))
+    jr, jc = NonconvexCore.jump_jacobian_structure(jm)
+    Jmat = _fixed_sparse_pattern(collect(Int, jr), collect(Int, jc), nineq + neq, m.n)
+    fill!(Jmat.nzval, 0.0)
+    jac_pos = zeros(Int, length(jr))
+    @inbounds for k in eachindex(jr)
+        jac_pos[k] = _csc_pos(Jmat.colptr, Jmat.rowval, Int(jr[k]), Int(jc[k]))
+    end
+    Jtmat = SparseMatrixCSC(Jmat')
+    fill!(Jtmat.nzval, 0.0)
+    Jt_map = zeros(Int, length(Jmat.nzval))
+    @inbounds for col in 1:size(Jmat, 2)
+        for p in nzrange(Jmat, col)
+            row = Jmat.rowval[p]
+            Jt_map[p] = _csc_pos(Jtmat.colptr, Jtmat.rowval, col, row)
+        end
+    end
+    cache.Jmat = Jmat
+    cache.Jtmat = Jtmat
+    cache.jac_vals = zeros(Float64, length(jr))
+    cache.jac_pos = jac_pos
+    cache.Jt_map = Jt_map
+    cache.mumps_sol = zeros(Float64, cache.N)
+    cache.mumps_res = zeros(Float64, cache.N)
+    cache.mumps_corr = zeros(Float64, cache.N)
+    cache.jac_x = zeros(Float64, m.n)
+    cache.jac_valid = false
+    cache.grad_w = zeros(Float64, nineq + neq)
+    cache.barrier_rows = ineq_barrier_rows(m)
+    hpos1 = zeros(Int, length(jm.hess_rows))
+    hpos2 = zeros(Int, length(jm.hess_rows))
+    @inbounds for k in eachindex(jm.hess_rows)
+        a, b = jm.hess_rows[k], jm.hess_cols[k]
+        hpos1[k] = cache.pos[(a, b)]
+        a == b || (hpos2[k] = cache.pos[(b, a)])
+    end
+    cache.h_pos1 = hpos1
+    cache.h_pos2 = hpos2
+    # Equality-block positions in the cached KKT pattern (fixed Jacobian
+    # sparsity, so the mapping is constant across Newton iterations).
+    eq_src = Int[]
+    eq_p1 = Int[]
+    eq_p2 = Int[]
+    @inbounds for c in 1:size(Jmat, 2)
+        for k in nzrange(Jmat, c)
+            row = Jmat.rowval[k]
+            row > nineq || continue
+            r = row - nineq
+            push!(eq_src, k)
+            push!(eq_p1, cache.pos[(m.n + r, c)])
+            push!(eq_p2, cache.pos[(c, m.n + r)])
+        end
+    end
+    cache.eq_src = eq_src
+    cache.eq_pos1 = eq_p1
+    cache.eq_pos2 = eq_p2
+    # Rank-one barrier curvature positions: for each inequality row, the
+    # positions of all ordered pairs in its Jacobian support. Precompute the
+    # flat position table when it fits a modest memory budget; larger/denser
+    # rows retain the dictionary lookup fallback.
+    rank_off = zeros(Int, nineq + 1)
+    total_pairs = 0
+    @inbounds for i in 1:nineq
+        d = length(nzrange(Jtmat, i))
+        total_pairs += d * d
+        rank_off[i + 1] = total_pairs
+    end
+    if total_pairs <= 2_000_000
+        rank_pos = zeros(Int, total_pairs)
+        idx = 0
+        @inbounds for i in 1:nineq
+            rng = nzrange(Jtmat, i)
+            for ia in rng
+                a = Jtmat.rowval[ia]
+                for ib in rng
+                    b = Jtmat.rowval[ib]
+                    idx += 1
+                    rank_pos[idx] = cache.pos[(a, b)]
+                end
+            end
+        end
+        cache.rank_off = rank_off
+        cache.rank_pos = rank_pos
+    else
+        cache.rank_off = Int[]
+        cache.rank_pos = Int[]
+    end
+    cache.Kbuf = SparseMatrixCSC(
+        cache.N, cache.N, copy(cache.colptr), copy(cache.I), zeros(length(cache.vals))
+    )
+    cache.scratch_jm = jm
+    return cache
+end
+
+function _update_sparse_kkt_jacobian!(cache::SparseKKTCache, m::IPMModel, x::AbstractVector)
+    J = cache.Jmat::SparseMatrixCSC{Float64,Int}
+    Jt = cache.Jtmat::SparseMatrixCSC{Float64,Int}
+    if cache.jac_valid && cache.jac_x == x
+        return J, Jt
+    end
+    jm = m.jump
+    fill!(J.nzval, 0.0)
+    NonconvexCore.jump_jacobian!(jm, cache.jac_vals, x)
+    @inbounds for k in eachindex(cache.jac_pos)
+        p = cache.jac_pos[k]
+        p == 0 || (J.nzval[p] += cache.jac_vals[k])
+    end
+    fill!(Jt.nzval, 0.0)
+    @inbounds for p in eachindex(J.nzval)
+        q = cache.Jt_map[p]
+        q == 0 || (Jt.nzval[q] = J.nzval[p])
+    end
+    copyto!(cache.jac_x, x)
+    cache.jac_valid = true
+    return J, Jt
 end
 
 function _sparse_colptr(I::AbstractVector{<:Integer}, J::AbstractVector{<:Integer}, N::Int)
@@ -940,6 +1131,11 @@ function _sparse_kkt_cache(m::IPMModel, st::IPMState)
     return SparseKKTCache(
         I, J, pos, F, zeros(length(I)), N, cp,
         Int32[], Int32[], Int[], Int[], Int[], nothing, false,
+        nothing, Float64[], Float64[], Float64[], Float64[],
+        nothing, nothing, Float64[], Int[], Int[],
+        Float64[], Float64[], Float64[],
+        Float64[], false, Float64[],
+        Bool[], Int[], Int[], Int[], Int[], Int[], Int[], Int[], nothing,
     )
 end
 
@@ -959,35 +1155,60 @@ function _fill_kkt_sparse!(
 )
     jm = m.jump
     n, mE = st.n, st.mE
+    _ensure_sparse_kkt_scratch!(cache, m)
     fill!(cache.vals, 0.0)
     v = cache.vals
     pos = cache.pos
     sel = opts.barrier
-    mu_w = zeros(jm.nineq + jm.neq)
-    r1_w = zeros(jm.nineq + jm.neq)
-    gvals = zeros(jm.nineq + jm.neq)
-    _jump_barrier_weights!(mu_w, r1_w, gvals, m, st.x, st.mu, opts)
+    mu_w = cache.mu_w
+    r1_w = cache.r1_w
+    gvals = cache.gvals
+    values_cached = cache.jac_valid && cache.jac_x == st.x
+    _jump_barrier_weights!(
+        mu_w, r1_w, gvals, m, st.x, st.mu, opts;
+        skip_values=values_cached, rowsbar=cache.barrier_rows,
+    )
     # equality-constraint curvature: the equality row weights are lamE
     @inbounds for i in 1:min(jm.neq, length(st.lamE))
         mu_w[jm.nineq + i] += st.lamE[i]
     end
-    hvals = zeros(length(jm.hess_rows))
+    hvals = cache.hvals
     NonconvexCore.jump_hessian_lagrangian!(jm, hvals, st.x, m.jump_obj ? 1.0 : 0.0, mu_w)
-    @inbounds for k in eachindex(jm.hess_rows)
-        a, b = jm.hess_rows[k], jm.hess_cols[k]
-        v[pos[(a, b)]] += hvals[k]
-        a != b && (v[pos[(b, a)]] += hvals[k])
+    hp1 = cache.h_pos1
+    hp2 = cache.h_pos2
+    @inbounds for k in eachindex(hvals)
+        p1 = hp1[k]
+        p1 == 0 || (v[p1] += hvals[k])
+        p2 = hp2[k]
+        p2 == 0 || (v[p2] += hvals[k])
     end
-    Jsp = NonconvexCore.jump_jacobian(jm, st.x)
-    Jt = SparseMatrixCSC(Jsp')
-    @inbounds for i in 1:jm.nineq
-        r1_w[i] == 0.0 && continue
-        rng = nzrange(Jt, i)
-        for ia in rng
-            a = Jt.rowval[ia]
-            va = Jt.nzval[ia]
-            for ib in rng
-                v[pos[(a, Jt.rowval[ib])]] += r1_w[i] * va * Jt.nzval[ib]
+    Jsp, Jt = _update_sparse_kkt_jacobian!(cache, m, st.x)
+    if !isempty(cache.rank_pos)
+        roff = cache.rank_off
+        rpos = cache.rank_pos
+        @inbounds for i in 1:jm.nineq
+            wi = r1_w[i]
+            wi == 0.0 && continue
+            rng = nzrange(Jt, i)
+            p = roff[i]
+            for ia in rng
+                va = wi * Jt.nzval[ia]
+                for ib in rng
+                    p += 1
+                    v[rpos[p]] += va * Jt.nzval[ib]
+                end
+            end
+        end
+    else
+        @inbounds for i in 1:jm.nineq
+            r1_w[i] == 0.0 && continue
+            rng = nzrange(Jt, i)
+            for ia in rng
+                a = Jt.rowval[ia]
+                va = Jt.nzval[ia]
+                for ib in rng
+                    v[pos[(a, Jt.rowval[ib])]] += r1_w[i] * va * Jt.nzval[ib]
+                end
             end
         end
     end
@@ -1004,17 +1225,14 @@ function _fill_kkt_sparse!(
     @inbounds for i in 1:n
         v[pos[(i, i)]] += _jump_bound_curvature(m, st.x, i, st.mu, opts, strict_b) + δw
     end
-    Jeq = Jsp[(jm.nineq + 1):end, :]
-    @inbounds for c in 1:size(Jeq, 2)
-        for k in nzrange(Jeq, c)
-            r = Jeq.rowval[k]
-            v[pos[(n + r, c)]] += Jeq.nzval[k]
-            v[pos[(c, n + r)]] += Jeq.nzval[k]
-        end
+    @inbounds for q in eachindex(cache.eq_src)
+        val = Jsp.nzval[cache.eq_src[q]]
+        v[cache.eq_pos1[q]] += val
+        v[cache.eq_pos2[q]] += val
     end
     if m.linAeq !== nothing
         A = m.linAeq
-        rowoff = n + size(Jeq, 1)
+        rowoff = n + jm.neq
         @inbounds for c in 1:size(A, 2)
             for k in nzrange(A, c)
                 r = A.rowval[k]
@@ -1028,9 +1246,9 @@ function _fill_kkt_sparse!(
     end
     # fixed CSC pattern preserving explicit structural zeros (diagonal
     # regularization slots and evaluator entries that happen to vanish)
-    return SparseMatrixCSC(
-        cache.N, cache.N, cache.colptr, cache.I, copy(cache.vals)
-    )
+    Kbuf = cache.Kbuf::SparseMatrixCSC{Float64,Int}
+    copyto!(Kbuf.nzval, cache.vals)
+    return Kbuf
 end
 
 function assemble_kkt_sparse!(
@@ -1391,14 +1609,14 @@ function _uns_mumps_load_values!(
 end
 
 function _uns_mumps_solve_checked!(
-    st::IPMState, K::SparseMatrixCSC, ws::_MumpsWorkspace
+    st::IPMState, K::SparseMatrixCSC, ws::_MumpsWorkspace, cache::SparseKKTCache
 )
     N = length(st.rhs)
-    sol = zeros(Float64, N)
+    sol = cache.mumps_sol
     ok = _mumps_solve!(ws, st.rhs, sol)
     ok && all(isfinite, sol) || return false, Inf
-    res = similar(sol)
-    corr = similar(sol)
+    res = cache.mumps_res
+    corr = cache.mumps_corr
     rhs_norm = maximum(abs, st.rhs; init = 0.0)
     ratio = function ()
         mul!(res, K, sol)
@@ -1462,7 +1680,7 @@ function _solve_kkt_sparse_mumps!(
             missing_neg = neg < mE
             missing_pos = pos < n
             if pos == n && neg == mE && zero == 0
-                ok_sol, rel = _uns_mumps_solve_checked!(st, K, ws)
+                ok_sol, rel = _uns_mumps_solve_checked!(st, K, ws, cache)
                 if ok_sol || (isfinite(rel) && rel <= 1e-5 && piv_tried)
                     δw > 0.0 && (ws.prev_primal_reg = δw)
                     cache.mumps_valid = true

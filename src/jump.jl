@@ -29,12 +29,14 @@ function _jump_barrier_weights!(
     m::IPMModel,
     x::AbstractVector,
     mu::Float64,
-    opts::IPMOptions,
+    opts::IPMOptions;
+    skip_values::Bool=false,
+    rowsbar::Union{Nothing,AbstractVector{Bool}}=nothing,
 )
     jm = m.jump
     sel = opts.barrier
-    rowsbar = ineq_barrier_rows(m)
-    NonconvexCore.jump_constraint_values!(jm, gvals, x)
+    rowsbar = rowsbar === nothing ? ineq_barrier_rows(m) : rowsbar
+    skip_values || NonconvexCore.jump_constraint_values!(jm, gvals, x)
     ε = 1e-6
     feasible = all(i -> !(rowsbar[i] && gvals[i] > -ε), 1:jm.nineq)
     strict = m.strict[] || feasible
@@ -84,6 +86,77 @@ function _jump_bound_curvature(
         end
     end
     return cur
+end
+
+# Cached fast barrier gradient for pure evaluator-backed JuMP models:
+# reuses the fixed Jacobian/Jacobian-transpose buffers and evaluator scratch
+# vectors, avoiding a fresh sparse Jacobian construction on every Newton step.
+function _jump_barrier_gradient_cached!(
+    g::AbstractVector,
+    m::IPMModel,
+    x::AbstractVector,
+    mu::Float64,
+    opts::IPMOptions,
+    cache::SparseKKTCache,
+)
+    jm = m.jump
+    sel = opts.barrier
+    nineq, neq = jm.nineq, jm.neq
+    fill!(g, 0.0)
+    NonconvexCore.jump_objective_gradient!(jm, g, x)
+    m.obj_scale != 1.0 && (g .*= m.obj_scale)
+    ε = 1e-6
+    rowsbar = cache.barrier_rows
+    gvals = cache.gvals
+    if nineq + neq > 0 && !(cache.jac_valid && cache.jac_x == x)
+        fill!(gvals, 0.0)
+        NonconvexCore.jump_constraint_values!(jm, gvals, x)
+        _update_sparse_kkt_jacobian!(cache, m, x)
+    end
+    feasible = true
+    @inbounds for i in 1:min(nineq, length(rowsbar))
+        rowsbar[i] && gvals[i] > -ε && (feasible = false)
+    end
+    if sel.box
+        @inbounds for i in 1:m.n
+            m.fixed_bounds[i] && continue
+            isfinite(m.xl[i]) && (x[i] - m.xl[i] <= ε && (feasible = false))
+            isfinite(m.xu[i]) && (m.xu[i] - x[i] <= ε && (feasible = false))
+        end
+    end
+    strict = m.strict[] || feasible
+    w = cache.grad_w
+    fill!(w, 0.0)
+    if nineq > 0
+        if strict
+            @inbounds for i in 1:min(nineq, length(rowsbar))
+                rowsbar[i] || continue
+                s = -gvals[i]
+                s > 0.0 || continue
+                w[i] = -_scalar_barrier_deriv(s, mu, sel.ineq_type)
+            end
+        else
+            @inbounds for i in 1:min(nineq, length(rowsbar))
+                rowsbar[i] && (w[i] = mu / ε)
+            end
+        end
+        Jt = cache.Jtmat::SparseMatrixCSC{Float64,Int}
+        mul!(g, Jt, w, 1.0, 1.0)
+    end
+    if sel.box
+        @inbounds for i in 1:m.n
+            m.fixed_bounds[i] && continue
+            if isfinite(m.xl[i])
+                d = x[i] - m.xl[i]
+                g[i] += strict ? _scalar_barrier_deriv(d, mu, sel.box_type) : -mu / ε
+            end
+            if isfinite(m.xu[i])
+                d = m.xu[i] - x[i]
+                g[i] -= strict ? _scalar_barrier_deriv(d, mu, sel.box_type) : -mu / ε
+            end
+        end
+    end
+    return g
 end
 
 # Gradient of the barrier objective for a JuMP-converted model: the signed
@@ -609,24 +682,35 @@ function _jump_penalty_merit(
     x::AbstractVector,
     opts::IPMOptions,
     ν::Float64,
-    gvals::Vector{Float64},
+    gvals::Vector{Float64};
+    cached_gvals::Union{Nothing,AbstractVector}=nothing,
+    cached_f::Union{Nothing,Float64}=nothing,
 )
     jm = m.jump
     sel = opts.barrier
-    f = m.obj_scale * (
-        m.jump_obj ?
-        jm.objective_sign * Float64(NonconvexCore.jump_objective_value(jm, x)) :
-        (m.obj === nothing ? 0.0 : Float64(m.obj(x)))
-    )
+    f = if cached_f === nothing
+        m.obj_scale * (
+            m.jump_obj ?
+            jm.objective_sign * Float64(NonconvexCore.jump_objective_value(jm, x)) :
+            (m.obj === nothing ? 0.0 : Float64(m.obj(x)))
+        )
+    else
+        cached_f
+    end
     isfinite(f) || return Inf
     φ = f
     nineq, neq = jm.nineq, jm.neq
-    length(gvals) == nineq + neq || resize!(gvals, nineq + neq)
-    NonconvexCore.jump_constraint_values!(jm, gvals, x)
+    g = if cached_gvals === nothing
+        length(gvals) == nineq + neq || resize!(gvals, nineq + neq)
+        NonconvexCore.jump_constraint_values!(jm, gvals, x)
+        gvals
+    else
+        cached_gvals
+    end
     ε = 1e-6
     feasible = true
     @inbounds for i in 1:nineq
-        gvals[i] > -ε && (feasible = false)
+        g[i] > -ε && (feasible = false)
     end
     if sel.box
         @inbounds for i in 1:m.n
@@ -637,7 +721,7 @@ function _jump_penalty_merit(
     end
     if m.strict[] || feasible
         @inbounds for i in 1:nineq
-            v = gvals[i]
+            v = g[i]
             v < 0 || return Inf
             φ += _scalar_barrier(-v, st.mu, sel.ineq_type)
         end
@@ -658,7 +742,7 @@ function _jump_penalty_merit(
         end
     else
         @inbounds for i in 1:nineq
-            φ += st.mu * _log_barrier_ext(-gvals[i], ε)
+            φ += st.mu * _log_barrier_ext(-g[i], ε)
         end
         if sel.box
             @inbounds for i in 1:m.n
@@ -672,13 +756,42 @@ function _jump_penalty_merit(
     end
     pen = 0.0
     @inbounds for i in 1:neq
-        pen += abs(gvals[nineq + i])
+        pen += abs(g[nineq + i])
     end
     if m.linAeq !== nothing
         r = m.linAeq * x .- m.linbeq
         pen += sum(abs, r)
     end
     return φ + ν * pen
+end
+
+# Single-pass filter values (barrier objective, L1 constraint violation)
+# for the fast evaluator-backed model: one constraint-values pass is shared
+# between the barrier objective and theta.
+function _jump_filter_phi_theta(
+    m::IPMModel, x::AbstractVector, mu::Float64, opts::IPMOptions,
+    gvals::Vector{Float64},
+)
+    jm = m.jump
+    nvals = jm.nineq + jm.neq
+    length(gvals) == nvals || resize!(gvals, nvals)
+    fill!(gvals, 0.0)
+    NonconvexCore.jump_constraint_values!(jm, gvals, x)
+    φ = _jump_scalar_barrier_value(m, x, mu, opts; gvals=gvals)
+    nineq = jm.nineq
+    θ = 0.0
+    @inbounds for i in 1:nineq
+        v = gvals[i]
+        v > 0.0 && (θ += v)
+    end
+    @inbounds for i in (nineq + 1):(nineq + jm.neq)
+        θ += abs(gvals[i])
+    end
+    if m.linAeq !== nothing
+        r = m.linAeq * x .- m.linbeq
+        θ += sum(abs, r)
+    end
+    return φ, θ
 end
 
 # Sparse equality-Jacobian products for JuMP-converted models (avoid
@@ -690,20 +803,35 @@ function _jump_eq_jac_mul!(
     nje = m.n_jump_eq
     fill!(out, 0.0)
     if nje > 0
-        J = NonconvexCore.jump_jacobian(jm, x)
-        row0 = jm.nineq
-        if J isa SparseMatrixCSC
-            @inbounds for col in 1:size(J, 2)
-                xj = dx[col]
-                for p in nzrange(J, col)
-                    row = J.rowval[p]
-                    if row > row0 && row <= row0 + nje
-                        out[row - row0] += J.nzval[p] * xj
-                    end
+        cache = m.kkt_cache
+        if cache isa SparseKKTCache && cache.scratch_jm === jm &&
+            cache.jac_valid && cache.jac_x == x
+            Jt = cache.Jtmat::SparseMatrixCSC{Float64,Int}
+            row0 = jm.nineq
+            @inbounds for i in 1:nje
+                col = row0 + i
+                s = 0.0
+                for p in nzrange(Jt, col)
+                    s += Jt.nzval[p] * dx[Jt.rowval[p]]
                 end
+                out[i] = s
             end
         else
-            mul!(view(out, 1:nje), view(J, (row0 + 1):(row0 + nje), :), dx)
+            J = NonconvexCore.jump_jacobian(jm, x)
+            row0 = jm.nineq
+            if J isa SparseMatrixCSC
+                @inbounds for col in 1:size(J, 2)
+                    xj = dx[col]
+                    for p in nzrange(J, col)
+                        row = J.rowval[p]
+                        if row > row0 && row <= row0 + nje
+                            out[row - row0] += J.nzval[p] * xj
+                        end
+                    end
+                end
+            else
+                mul!(view(out, 1:nje), view(J, (row0 + 1):(row0 + nje), :), dx)
+            end
         end
     end
     offset = nje + 1
@@ -725,22 +853,38 @@ function _jump_eq_jac_tmul!(
     isempty(lamE) && return r
     nje = m.n_jump_eq
     if nje > 0
-        J = NonconvexCore.jump_jacobian(jm, x)
-        row0 = jm.nineq
-        if J isa SparseMatrixCSC
-            @inbounds for col in 1:size(J, 2)
-                s = 0.0
-                for p in nzrange(J, col)
-                    row = J.rowval[p]
-                    if row > row0 && row <= row0 + nje
-                        s += J.nzval[p] * lamE[row - row0]
-                    end
+        cache = m.kkt_cache
+        cached = cache isa SparseKKTCache && cache.scratch_jm === jm &&
+            cache.jac_valid && cache.jac_x == x
+        if cached
+            Jt = cache.Jtmat::SparseMatrixCSC{Float64,Int}
+            row0 = jm.nineq
+            @inbounds for i in 1:nje
+                li = lamE[i]
+                li == 0.0 && continue
+                col = row0 + i
+                for p in nzrange(Jt, col)
+                    r[Jt.rowval[p]] += Jt.nzval[p] * li
                 end
-                r[col] += s
             end
         else
-            Jeq = view(J, (row0 + 1):(row0 + nje), :)
-            mul!(r, transpose(Jeq), view(lamE, 1:nje), 1.0, 1.0)
+            J = NonconvexCore.jump_jacobian(jm, x)
+            row0 = jm.nineq
+            if J isa SparseMatrixCSC
+                @inbounds for col in 1:size(J, 2)
+                    s = 0.0
+                    for p in nzrange(J, col)
+                        row = J.rowval[p]
+                        if row > row0 && row <= row0 + nje
+                            s += J.nzval[p] * lamE[row - row0]
+                        end
+                    end
+                    r[col] += s
+                end
+            else
+                Jeq = view(J, (row0 + 1):(row0 + nje), :)
+                mul!(r, transpose(Jeq), view(lamE, 1:nje), 1.0, 1.0)
+            end
         end
     end
     offset = nje + 1
@@ -885,6 +1029,22 @@ mutable struct _StageSparseWorkspace
     J::SparseMatrixCSC{Float64,Int}
     jac_vals::Vector{Float64}
     jac_pos::Vector{Int}
+    # Fixed-pattern sparse violation Hessian and positional maps for the
+    # base terms (evaluator Hessian + J' diag(active) J + linear blocks);
+    # rebuilt lazily, filled positionally on every stage iteration.
+    H::Any
+    h_pos1::Vector{Int}
+    h_pos2::Vector{Int}
+    row_off::Vector{Int}
+    row_jidx::Vector{Int}
+    rank_off::Vector{Int}
+    rank_pos::Vector{Int}
+    diag_pos::Vector{Int}
+    linAeq_Ct::Any
+    linAeq_rank_pos::Vector{Int}
+    linAineq_Ct::Any
+    linAineq_rank_off::Vector{Int}
+    linAineq_rank_pos::Vector{Int}
 end
 
 function _StageSparseWorkspace(m::IPMModel)
@@ -897,18 +1057,172 @@ function _StageSparseWorkspace(m::IPMModel)
     @inbounds for k in eachindex(jr)
         jac_pos[k] = _csc_lookup(Jpat.colptr, Jpat.rowval, jr[k], jc[k])
     end
+    base = (
+        n, zeros(nr), zeros(nr), zeros(nr), falses(nr),
+        zeros(length(jm.hess_rows)), zeros(n), zeros(n),
+        Jpat, zeros(length(jr)), jac_pos,
+    )
+    # Fast fixed-pattern Hessian for the common evaluator-backed model.
+    # The outer-product patterns (jump rows + linear blocks) are static; if
+    # the pair count is huge, leave the cache disabled and let the caller
+    # use the allocating sparse-assembly path.
+    Jtpat = SparseMatrixCSC(Jpat')
+    AtA = m.linAeq === nothing ? nothing : SparseMatrixCSC(m.linAeq')
+    AtI = m.linAineq === nothing ? nothing : SparseMatrixCSC(m.linAineq')
+    total_pairs = 0
+    @inbounds for r in 1:nr
+        d = length(nzrange(Jtpat, r))
+        total_pairs += d * d
+    end
+    if AtA !== nothing
+        @inbounds for r in 1:size(AtA, 2)
+            d = length(nzrange(AtA, r))
+            total_pairs += d * d
+        end
+    end
+    if AtI !== nothing
+        @inbounds for r in 1:size(AtI, 2)
+            d = length(nzrange(AtI, r))
+            total_pairs += d * d
+        end
+    end
+    if total_pairs > 2_000_000
+        return _StageSparseWorkspace(
+            base..., nothing, Int[], Int[], Int[], Int[], Int[], Int[], Int[],
+            nothing, Int[], nothing, Int[], Int[],
+        )
+    end
+    HI = Int[]
+    HJ = Int[]
+    sizehint!(HI, total_pairs + length(jm.hess_rows) * 2 + n)
+    sizehint!(HJ, total_pairs + length(jm.hess_rows) * 2 + n)
+    @inbounds for k in eachindex(jm.hess_rows)
+        a, b = jm.hess_rows[k], jm.hess_cols[k]
+        push!(HI, a); push!(HJ, b)
+        a == b || (push!(HI, b); push!(HJ, a))
+    end
+    @inbounds for r in 1:nr
+        rng = nzrange(Jtpat, r)
+        for ia in rng
+            a = Jtpat.rowval[ia]
+            for ib in rng
+                push!(HI, a); push!(HJ, Jtpat.rowval[ib])
+            end
+        end
+    end
+    if AtA !== nothing
+        @inbounds for r in 1:size(AtA, 2)
+            rng = nzrange(AtA, r)
+            for ia in rng
+                a = AtA.rowval[ia]
+                for ib in rng
+                    push!(HI, a); push!(HJ, AtA.rowval[ib])
+                end
+            end
+        end
+    end
+    if AtI !== nothing
+        @inbounds for r in 1:size(AtI, 2)
+            rng = nzrange(AtI, r)
+            for ia in rng
+                a = AtI.rowval[ia]
+                for ib in rng
+                    push!(HI, a); push!(HJ, AtI.rowval[ib])
+                end
+            end
+        end
+    end
+    @inbounds for i in 1:n
+        push!(HI, i); push!(HJ, i)
+    end
+    H = _sparse_pattern_from_coords(HI, HJ, n, n)
+    cp, rv = H.colptr, H.rowval
+    h_pos1 = zeros(Int, length(jm.hess_rows))
+    h_pos2 = zeros(Int, length(jm.hess_rows))
+    @inbounds for k in eachindex(jm.hess_rows)
+        a, b = jm.hess_rows[k], jm.hess_cols[k]
+        h_pos1[k] = _csc_lookup(cp, rv, a, b)
+        h_pos2[k] = a == b ? 0 : _csc_lookup(cp, rv, b, a)
+    end
+    # Row support of the jump Jacobian: positions into J.nzval and the
+    # ordered-pair positions in the cached Hessian pattern.
+    counts = zeros(Int, nr)
+    @inbounds for r in 1:nr
+        counts[r] = length(nzrange(Jtpat, r))
+    end
+    row_off = zeros(Int, nr + 1)
+    @inbounds for r in 1:nr
+        row_off[r + 1] = row_off[r] + counts[r]
+    end
+    row_jidx = zeros(Int, row_off[end])
+    fillpos = copy(view(row_off, 1:nr))
+    @inbounds for col in 1:n
+        for p in nzrange(Jpat, col)
+            r = Jpat.rowval[p]
+            fillpos[r] += 1
+            row_jidx[fillpos[r]] = p
+        end
+    end
+    rank_off = zeros(Int, nr + 1)
+    @inbounds for r in 1:nr
+        rank_off[r + 1] = rank_off[r] + counts[r] * counts[r]
+    end
+    rank_pos = zeros(Int, rank_off[end])
+    idx = 0
+    @inbounds for r in 1:nr
+        rng = nzrange(Jtpat, r)
+        for ia in rng
+            a = Jtpat.rowval[ia]
+            for ib in rng
+                b = Jtpat.rowval[ib]
+                idx += 1
+                rank_pos[idx] = _csc_lookup(cp, rv, a, b)
+            end
+        end
+    end
+    diag_pos = zeros(Int, n)
+    @inbounds for i in 1:n
+        diag_pos[i] = _csc_lookup(cp, rv, i, i)
+    end
+    linAeq_rank_pos = Int[]
+    if AtA !== nothing
+        linAeq_rank_pos = Int[]
+        sizehint!(linAeq_rank_pos, total_pairs)
+        @inbounds for r in 1:size(AtA, 2)
+            rng = nzrange(AtA, r)
+            for ia in rng
+                a = AtA.rowval[ia]
+                for ib in rng
+                    b = AtA.rowval[ib]
+                    push!(linAeq_rank_pos, _csc_lookup(cp, rv, a, b))
+                end
+            end
+        end
+    end
+    linAineq_rank_off = zeros(Int, AtI === nothing ? 1 : size(AtI, 2) + 1)
+    linAineq_rank_pos = Int[]
+    if AtI !== nothing
+        @inbounds for r in 1:size(AtI, 2)
+            d = length(nzrange(AtI, r))
+            linAineq_rank_off[r + 1] = linAineq_rank_off[r] + d * d
+        end
+        resize!(linAineq_rank_pos, linAineq_rank_off[end])
+        idx = 0
+        @inbounds for r in 1:size(AtI, 2)
+            rng = nzrange(AtI, r)
+            for ia in rng
+                a = AtI.rowval[ia]
+                for ib in rng
+                    b = AtI.rowval[ib]
+                    idx += 1
+                    linAineq_rank_pos[idx] = _csc_lookup(cp, rv, a, b)
+                end
+            end
+        end
+    end
     return _StageSparseWorkspace(
-        n,
-        zeros(nr),
-        zeros(nr),
-        zeros(nr),
-        falses(nr),
-        zeros(length(jm.hess_rows)),
-        zeros(n),
-        zeros(n),
-        Jpat,
-        zeros(length(jr)),
-        jac_pos,
+        base..., H, h_pos1, h_pos2, row_off, row_jidx, rank_off, rank_pos,
+        diag_pos, AtA, linAeq_rank_pos, AtI, linAineq_rank_off, linAineq_rank_pos,
     )
 end
 
@@ -966,31 +1280,101 @@ function _jump_stage_gradient_hessian_sparse!(
     NonconvexCore.jump_hessian_lagrangian!(
         jm, hvals, x, m.jump_obj ? w * m.obj_scale : 0.0, mu_w
     )
-    H = if isempty(jm.hess_rows)
-        spzeros(n, n)
-    else
-        Hraw = sparse(jm.hess_rows, jm.hess_cols, hvals, n, n)
-        Hraw + sparse(transpose(Hraw)) - spdiagm(0 => diag(Hraw))
-    end
-    if any(active)
-        rows_act = findall(active)
-        Jact = J[rows_act, :]
-        H = H + Jact' * Jact
-    end
-    if m.linAeq !== nothing
-        r = m.linAeq * x .- m.linbeq
-        mul!(g, m.linAeq', r, 1.0, 1.0)
-        H = H + m.linAeq' * m.linAeq
-    end
-    if m.linAineq !== nothing
-        v = m.linAineq * x .- m.linbineq
-        wlin = max.(v .+ ε, 0.0)
-        mul!(g, m.linAineq', wlin, 1.0, 1.0)
-        rows_act = [i for i in eachindex(v) if v[i] + ε > 0]
-        if !isempty(rows_act)
-            Aact = m.linAineq[rows_act, :]
-            H = H + Aact' * Aact
+    H = if ws.H === nothing
+        H0 = if isempty(jm.hess_rows)
+            spzeros(n, n)
+        else
+            Hraw = sparse(jm.hess_rows, jm.hess_cols, hvals, n, n)
+            Hraw + sparse(transpose(Hraw)) - spdiagm(0 => diag(Hraw))
         end
+        if any(active)
+            rows_act = findall(active)
+            Jact = J[rows_act, :]
+            H0 = H0 + Jact' * Jact
+        end
+        if m.linAeq !== nothing
+            r = m.linAeq * x .- m.linbeq
+            mul!(g, m.linAeq', r, 1.0, 1.0)
+            H0 = H0 + m.linAeq' * m.linAeq
+        end
+        if m.linAineq !== nothing
+            v = m.linAineq * x .- m.linbineq
+            wlin = max.(v .+ ε, 0.0)
+            mul!(g, m.linAineq', wlin, 1.0, 1.0)
+            rows_act = [i for i in eachindex(v) if v[i] + ε > 0]
+            if !isempty(rows_act)
+                Aact = m.linAineq[rows_act, :]
+                H0 = H0 + Aact' * Aact
+            end
+        end
+        H0
+    else
+        Hbuf = ws.H::SparseMatrixCSC{Float64,Int}
+        Hnz = Hbuf.nzval
+        fill!(Hnz, 0.0)
+        hp1 = ws.h_pos1
+        hp2 = ws.h_pos2
+        @inbounds for k in eachindex(hvals)
+            p1 = hp1[k]
+            p1 == 0 || (Hnz[p1] += hvals[k])
+            p2 = hp2[k]
+            p2 == 0 || (Hnz[p2] += hvals[k])
+        end
+        rpos = ws.rank_pos
+        roff = ws.rank_off
+        roffj = ws.row_off
+        rjidx = ws.row_jidx
+        Jnz = J.nzval
+        @inbounds for r in 1:length(active)
+            active[r] || continue
+            a0 = roffj[r] + 1
+            a1 = roffj[r + 1]
+            p = roff[r]
+            for ia in a0:a1
+                va = Jnz[rjidx[ia]]
+                for ib in a0:a1
+                    p += 1
+                    Hnz[rpos[p]] += va * Jnz[rjidx[ib]]
+                end
+            end
+        end
+        if m.linAeq !== nothing
+            r = m.linAeq * x .- m.linbeq
+            mul!(g, m.linAeq', r, 1.0, 1.0)
+            AtA = ws.linAeq_Ct::SparseMatrixCSC{Float64,Int}
+            p = 0
+            @inbounds for rr in 1:size(AtA, 2)
+                rng = nzrange(AtA, rr)
+                for ia in rng
+                    va = AtA.nzval[ia]
+                    for ib in rng
+                        p += 1
+                        Hnz[ws.linAeq_rank_pos[p]] += va * AtA.nzval[ib]
+                    end
+                end
+            end
+        end
+        if m.linAineq !== nothing
+            v = m.linAineq * x .- m.linbineq
+            wlin = max.(v .+ ε, 0.0)
+            mul!(g, m.linAineq', wlin, 1.0, 1.0)
+            AtI = ws.linAineq_Ct::SparseMatrixCSC{Float64,Int}
+            roff_i = ws.linAineq_rank_off
+            rpos_i = ws.linAineq_rank_pos
+            @inbounds for rr in 1:size(AtI, 2)
+                v[rr] + ε > 0 || continue
+                rng = nzrange(AtI, rr)
+                p = roff_i[rr]
+                for ia in rng
+                    va = AtI.nzval[ia]
+                    for ib in rng
+                        p += 1
+                        Hnz[rpos_i[p]] += va * AtI.nzval[ib]
+                    end
+                end
+            end
+        end
+        Hbuf
     end
     nji, nje = m.n_jump_ineq, m.n_jump_eq
     for (k, c) in enumerate(m.nlineqs)
@@ -1034,7 +1418,21 @@ function _jump_stage_gradient_hessian_sparse!(
             diagadd[i] += prox
         end
     end
-    any(!iszero, diagadd) && (H = H + spdiagm(0 => diagadd))
+    if any(!iszero, diagadd)
+        if ws.H !== nothing &&
+            !_has_native_violation_part(m) &&
+            !(m.obj !== nothing && !(m.jump_obj && isempty(m.relaxed_eqs) &&
+                                      isempty(m.relaxed_ineqs)))
+            Hnz = H.nzval
+            dpos = ws.diag_pos
+            @inbounds for i in 1:n
+                di = diagadd[i]
+                di == 0.0 || (Hnz[dpos[i]] += di)
+            end
+            return H
+        end
+        H = H + spdiagm(0 => diagadd)
+    end
     return H
 end
 

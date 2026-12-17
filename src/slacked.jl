@@ -1250,6 +1250,11 @@ function _slacked_sparse_cache(m::IPMModel, st::SlackedState)
     return SparseKKTCache(
         I, J, pos, F, zeros(length(I)), N, cp,
         Int32[], Int32[], Int[], Int[], Int[], nothing, false,
+        nothing, Float64[], Float64[], Float64[], Float64[],
+        nothing, nothing, Float64[], Int[], Int[],
+        Float64[], Float64[], Float64[],
+        Float64[], false, Float64[],
+        Bool[], Int[], Int[], Int[], Int[], Int[], Int[], Int[], nothing,
     )
 end
 

@@ -322,6 +322,42 @@ function _probe_linear(c, x0)
     return nothing
 end
 
+# Compatibility accessor for the shared JuMP/MOI evaluator. Released
+# NonconvexCore 2.3.2 exposes the JuMP evaluator types and derivative
+# routines but not the newer jump_evaluator/_raw_jump_function convenience
+# helpers, so keep the small probe local.
+_raw_jump_function(f) =
+    if f isa NonconvexCore.FlattenedFunction
+        _raw_jump_function(NonconvexCore.getrawfunction(f))
+    elseif f isa NonconvexCore.FunctionWrapper
+        _raw_jump_function(NonconvexCore.getfunction(f))
+    else
+        f
+    end
+
+function _model_jump_evaluator(model::AbstractModel)
+    obj = getobjective(model)
+    obj === nothing && return nothing
+    raw = _raw_jump_function(getfunction(obj))
+    raw isa NonconvexCore.JuMPModelObjective || return nothing
+    m = raw.m
+    for (cs, T, count) in (
+        (model.ineq_constraints, NonconvexCore.JuMPModelIneq, m.nineq),
+        (model.eq_constraints, NonconvexCore.JuMPModelEq, m.neq),
+    )
+        if count == 0
+            isempty(cs.fs) || return nothing
+        else
+            length(cs.fs) == 1 || return nothing
+            c = only(cs.fs)
+            f = _raw_jump_function(c.f)
+            (f isa T && f.m === m && getdim(c) == count && all(iszero, c.rhs)) ||
+                return nothing
+        end
+    end
+    return m
+end
+
 """
     build_ipm_model(m::VecModel, opts::IPMOptions)
 
@@ -331,7 +367,7 @@ function build_ipm_model(m::AbstractModel, opts::IPMOptions)
     # A JuMP-converted model keeps its constraints in one shared MOI
     # evaluator: the linear-constancy probe must not split its rows (the
     # evaluator already handles affine rows in closed form).
-    jump = NonconvexCore.jump_evaluator(m) # the pure-model fast path probe
+    jump = _model_jump_evaluator(m) # the pure-model fast path probe
     n = length(getmin(m))
     xl = Float64.(getmin(m))
     xu = Float64.(getmax(m))
@@ -495,7 +531,7 @@ function build_ipm_model(m::AbstractModel, opts::IPMOptions)
     # evaluator; native constraints may sit next to them. The evaluator
     # fast path covers the JuMP rows (reordered to the front of each
     # constraint block), the native rows keep the generic AD path.
-    _jump_of(f) = NonconvexCore._raw_jump_function(f)
+    _jump_of(f) = _raw_jump_function(f)
     objraw = objf === nothing ? nothing : _jump_of(getfunction(objf))
     obj_jump_eval = objraw isa NonconvexCore.JuMPModelObjective ? objraw.m : nothing
     jump_eval = obj_jump_eval

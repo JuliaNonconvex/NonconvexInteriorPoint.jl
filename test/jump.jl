@@ -19,7 +19,7 @@
 
     # the converted model carries the shared evaluator
     vm, _, _ = NonconvexCore.tovecmodel(make_model())
-    @test NonconvexCore.jump_evaluator(vm) !== nothing
+    @test NonconvexInteriorPoint._model_jump_evaluator(vm) !== nothing
 
     # the true solution: the equality pins x1+x2+y = 4 and the inequalities
     # are inactive → the projection of (1, 2, 1.5) onto the equality

@@ -265,6 +265,51 @@ function _jteq_λ!(r::AbstractVector, m::IPMModel, x::AbstractVector, lamE::Abst
     return nothing
 end
 
+# Load the primal constraint values at st.x into st.cE/st.cI, reusing the
+# evaluator pass already performed by the cached JuMP barrier gradient (and
+# avoiding fresh cE/cI allocations on the hot Newton path).
+function _load_slacks!(m::IPMModel, st::IPMState, opts::IPMOptions)
+    jm = m.jump
+    nji, nje = jm === nothing ? (0, 0) : (m.n_jump_ineq, m.n_jump_eq)
+    cache = m.kkt_cache
+    if jm !== nothing && nji + nje > 0
+        if cache isa SparseKKTCache && cache.scratch_jm === jm &&
+            cache.jac_valid && cache.jac_x == st.x &&
+            _can_fast_jump_merit(m, opts)
+            nje > 0 && copyto!(
+                view(st.cE, 1:nje),
+                view(cache.gvals, (jm.nineq + 1):(jm.nineq + jm.neq)),
+            )
+            nji > 0 && copyto!(view(st.cI, 1:nji), view(cache.gvals, 1:jm.nineq))
+        else
+            g = zeros(Float64, jm.nineq + jm.neq)
+            NonconvexCore.jump_constraint_values!(jm, g, st.x)
+            nje > 0 && copyto!(
+                view(st.cE, 1:nje),
+                view(g, (jm.nineq + 1):(jm.nineq + jm.neq)),
+            )
+            nji > 0 && copyto!(view(st.cI, 1:nji), view(g, 1:jm.nineq))
+        end
+    end
+    m.counter[] += length(m.nleqs) + length(m.nlineqs)
+    offset = nje + 1
+    for c in m.nleqs[(nje > 0 ? 2 : 1):end]
+        v = _vec(c(st.x))
+        d = length(v)
+        copyto!(view(st.cE, offset:(offset + d - 1)), v)
+        offset += d
+    end
+    offset = nji + 1
+    for c in m.nlineqs[(nji > 0 ? 2 : 1):end]
+        v = _vec(c(st.x))
+        d = length(v)
+        copyto!(view(st.cI, offset:(offset + d - 1)), v)
+        offset += d
+    end
+    eval_linear_cons!(st.cE, st.cI, m, st.x)
+    return nothing
+end
+
 # Re-evaluate the primal-barrier state residuals at the current st.x.
 function _refresh_barrier_state!(
     m::IPMModel, st::IPMState, opts::IPMOptions
@@ -272,9 +317,7 @@ function _refresh_barrier_state!(
     st.f = _aug_objective(m, st.x)
     m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
     barrier_gradient!(st.gf, m, st.x, st.mu, opts)
-    cE, cI = _slacks(m, st.x)
-    copyto!(st.cE, cE)
-    copyto!(st.cI, cI)
+    _load_slacks!(m, st, opts)
     primal_inf = max(
         isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
         isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
@@ -362,16 +405,29 @@ function _filter_backtrack!(
 )
     γ = opts.filter_gamma
     β = opts.filter_beta
-    θ_cur = _filter_theta(m, st.x)
-    φ_cur = barrier_objective(m, st.x, st.mu, opts)
+    fast_filter = m.jump !== nothing && _can_fast_jump_merit(m, opts)
+    θ_cur, φ_cur = if fast_filter
+        φc, θc = _jump_filter_phi_theta(m, st.x, st.mu, opts, st.merit_g)
+        θc, φc
+    else
+        _filter_theta(m, st.x), barrier_objective(m, st.x, st.mu, opts)
+    end
     dφbar = dot(st.gf, dx)
     theta_min = opts.filter_small_infeasibility_factor * max(1.0, θ_cur)
     α = _bound_step(st.x, dx, m, opts)
     while α > 1e-14
         xt .= st.x .+ α .* dx
-        φt = barrier_objective(m, xt, st.mu, opts)
+        if fast_filter
+            φt, θt = _jump_filter_phi_theta(m, xt, st.mu, opts, st.merit_g)
+        else
+            φt = barrier_objective(m, xt, st.mu, opts)
+            if isfinite(φt)
+                θt = _filter_theta(m, xt)
+            else
+                θt = Inf
+            end
+        end
         if isfinite(φt)
-            θt = _filter_theta(m, xt)
             pred = -α * dφbar
             switching = pred > 0.0 &&
                 α * ((-dφbar)^opts.switching_merit_exponent) >
@@ -485,9 +541,7 @@ function _newton_barrier_step!(
     st.f = _aug_objective(m, st.x)
     m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
     barrier_gradient!(st.gf, m, st.x, st.mu, opts)
-    cE, cI = _slacks(m, st.x)
-    copyto!(st.cE, cE)
-    copyto!(st.cI, cI)
+    _load_slacks!(m, st, opts)
     dense_j = mode === :direct && !_direct_sparse_kkt(m, st, opts)
     dense_j && assemble_jacobian!(st, m)
 
@@ -561,7 +615,17 @@ function _newton_barrier_step!(
         ν = ν_full
         dφ = _penalty_directional_derivative(st.gf, dx, st.cE, JEdx, ν)
     end
-    φ0 = penalty_merit(m, st, st.x, opts; ν=ν)
+    cache_m = m.kkt_cache
+    φ0 = if m.jump !== nothing && _can_fast_jump_merit(m, opts) &&
+        cache_m isa SparseKKTCache && cache_m.scratch_jm === m.jump &&
+        cache_m.jac_valid && cache_m.jac_x == st.x
+        _jump_penalty_merit(
+            m, st, st.x, opts, ν, st.merit_g;
+            cached_gvals=cache_m.gvals, cached_f=m.obj_scale * st.f,
+        )
+    else
+        penalty_merit(m, st, st.x, opts; ν=ν)
+    end
     accepted = false
     # A (near) pure-dual step, or a step that preserves the equalities to
     # first order (J_E dx ≈ 0): the exact-penalty merit is flat along dx and
@@ -828,9 +892,7 @@ function _ipm_solve_inner!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         st.f = _aug_objective(m, st.x)
         m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
         barrier_gradient!(st.gf, m, st.x, st.mu, opts)
-        cE, cI = _slacks(m, st.x)
-        copyto!(st.cE, cE)
-        copyto!(st.cI, cI)
+        _load_slacks!(m, st, opts)
         # Practical convergence of the inner-optimizer path: the barrier
         # subproblem solved at mu <= mu_min is O(mu_min)-close to the
         # original solution, and its dual residual (lambda = mu/s) cannot
@@ -1062,6 +1124,7 @@ function _feasibility_stage!(
     stage_cons_buf = m.jump === nothing ? nothing :
         zeros(Float64, m.n_jump_ineq + m.n_jump_eq)
     fθ = z -> _violation_objective(m, z; ε=ε, buf=stage_cons_buf)
+    fθ_last = Ref(0.0)
     f! = z -> begin
         objval = if m.obj === nothing
             0.0
@@ -1071,7 +1134,9 @@ function _feasibility_stage!(
         else
             Float64(m.obj(z))
         end
-        val = fθ(z) + wstage * m.obj_scale * objval
+        fθval = fθ(z)
+        fθ_last[] = fθval
+        val = fθval + wstage * m.obj_scale * objval
         if x_ref !== nothing && prox != 0.0
             val += 0.5 * prox * sum(abs2, z .- x_ref)
         end
@@ -1092,6 +1157,7 @@ function _feasibility_stage!(
     stage_chol = nothing
     stage_chol_ptr = nothing
     stage_chol_row = nothing
+    φ_current = NaN
     for iter in 1:max_iter
         time() > deadline && return nothing
         m.counter[] += 1 + length(m.nlineqs) + length(m.nleqs)
@@ -1120,16 +1186,13 @@ function _feasibility_stage!(
             for retry in 1:30
                 okd = try
                     same_pattern = stage_chol !== nothing &&
-                        stage_chol_ptr == Hs.colptr &&
-                        stage_chol_row == Hs.rowval
+                        stage_chol_ptr === Hs.colptr &&
+                        stage_chol_row === Hs.rowval
                     F = if same_pattern
                         Ftry = cholesky!(
                             stage_chol, Symmetric(Hs); shift=δ, check=false
                         )
-                        if !issuccess(Ftry)
-                            stage_chol = nothing
-                            throw(LinearAlgebra.PosDefException(1))
-                        end
+                        issuccess(Ftry) || throw(LinearAlgebra.PosDefException(1))
                         Ftry
                     else
                         Fnew = cholesky(
@@ -1137,8 +1200,8 @@ function _feasibility_stage!(
                         )
                         issuccess(Fnew) || throw(LinearAlgebra.PosDefException(1))
                         stage_chol = Fnew
-                        stage_chol_ptr = copy(Hs.colptr)
-                        stage_chol_row = copy(Hs.rowval)
+                        stage_chol_ptr = Hs.colptr
+                        stage_chol_row = Hs.rowval
                         Fnew
                     end
                     ldiv!(dx, F, .-g)
@@ -1196,10 +1259,11 @@ function _feasibility_stage!(
         end
         solved || return nothing
         # Armijo backtracking on the violation objective
-        φ0 = f!(x)
+        φ0 = isfinite(φ_current) ? φ_current : f!(x)
         α = 1.0
         dφ = dot(g, dx)
         accepted = false
+        φ = NaN
         while α > 1e-14
             xt .= x .+ α .* dx
             φ = f!(xt)
@@ -1219,9 +1283,11 @@ function _feasibility_stage!(
             @inbounds for i in 1:m.n
                 x[i] += 1e-3 * (1 + abs(x[i])) * sin(1.7 * i + 2.3 * restarts)
             end
+            φ_current = NaN
             continue
         end
         x .+= α .* dx
+        φ_current = φ
         # all margins (1e-2) met: the JuMP-converted models use the dense
         # stage solve and stop at 1e-6 (deep enough for the 1e-6 strict
         # zone, and the empirically stable setting for their barrier
@@ -1244,7 +1310,7 @@ function _feasibility_stage!(
                 stage_tol = 1e-12
                 lin_tol = 1e-8
             end
-            if fθ(x) <= stage_tol &&
+            if fθ_last[] <= stage_tol &&
                 (m.linAeq === nothing ||
                  maximum(abs, m.linAeq * x .- m.linbeq) <= lin_tol)
                 return nothing
