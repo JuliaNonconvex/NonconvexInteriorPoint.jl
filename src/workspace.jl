@@ -323,9 +323,15 @@ function _refresh_barrier_state!(
         isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
         _set_violation(m, st.x),
     )
-    rstat = copy(st.gf)
-    _jteq_λ!(rstat, m, st.x, st.lamE)
-    dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
+    # the KKT right-hand side starts as -(gf + J_E' λE): compute it once
+    # here, derive the stationarity residual from it, and keep it for the
+    # next inner Newton step at the same (x, mu)
+    fill_rhs!(st, m, st.gf)
+    dual_inf = isempty(st.gf) ? 0.0 : maximum(abs, view(st.rhs, 1:st.n))
+    st.cached_dual = dual_inf
+    st.cached_primal = primal_inf
+    st.eval_mu = st.mu
+    st.eval_valid = true
     return dual_inf, primal_inf
 end
 
@@ -537,11 +543,15 @@ end
 function _newton_barrier_step!(
     m::IPMModel, st::IPMState, opts::IPMOptions, mode::Symbol, xt::Vector{Float64}
 )
-    # --- evaluate ---
-    st.f = _aug_objective(m, st.x)
-    m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
-    barrier_gradient!(st.gf, m, st.x, st.mu, opts)
-    _load_slacks!(m, st, opts)
+    # --- evaluate (reuse the accepted-point state from the previous step
+    # when x and mu are unchanged) ---
+    reuse_eval = st.eval_valid && st.eval_mu == st.mu
+    if !reuse_eval
+        st.f = _aug_objective(m, st.x)
+        m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
+        barrier_gradient!(st.gf, m, st.x, st.mu, opts)
+        _load_slacks!(m, st, opts)
+    end
     dense_j = mode === :direct && !_direct_sparse_kkt(m, st, opts)
     dense_j && assemble_jacobian!(st, m)
 
@@ -554,18 +564,25 @@ function _newton_barrier_step!(
         end
     end
 
-    # --- residuals ---
-    primal_inf = max(
-        isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
-        isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
-        _set_violation(m, st.x),
-    )
-    rstat = copy(st.gf)
-    _jteq_λ!(rstat, m, st.x, st.lamE)
-    dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
+    # --- residuals and KKT right-hand side ---
+    if reuse_eval
+        primal_inf = st.cached_primal
+        dual_inf = st.cached_dual
+    else
+        primal_inf = max(
+            isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
+            isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
+            _set_violation(m, st.x),
+        )
+        fill_rhs!(st, m, st.gf)
+        dual_inf = isempty(st.gf) ? 0.0 : maximum(abs, view(st.rhs, 1:st.n))
+        st.cached_dual = dual_inf
+        st.cached_primal = primal_inf
+        st.eval_mu = st.mu
+        st.eval_valid = true
+    end
 
     # --- KKT solve ---
-    fill_rhs!(st, m, st.gf)
     ok = if mode === :direct
         if st.n + st.mE > 600 && _can_use_sparse_kkt(m, opts)
             solve_kkt_sparse!(st, m, opts) || solve_kkt_dense!(st, m, opts)
@@ -775,15 +792,23 @@ function _barrier_soc!(
 end
 
 # Residual/convergence/μ bookkeeping shared by the outer loops.
-function _outer_update!(m::IPMModel, st::IPMState, opts::IPMOptions, iter::Int, t0::Float64)
-    primal_inf = max(
-        isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
-        isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
-        _set_violation(m, st.x),
-    )
-    rstat = copy(st.gf)
-    _jteq_λ!(rstat, m, st.x, st.lamE)
-    dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
+function _outer_update!(
+    m::IPMModel, st::IPMState, opts::IPMOptions, iter::Int, t0::Float64;
+    dual_inf::Union{Nothing,Float64}=nothing,
+    primal_inf::Union{Nothing,Float64}=nothing,
+)
+    if primal_inf === nothing
+        primal_inf = max(
+            isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
+            isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
+            _set_violation(m, st.x),
+        )
+    end
+    if dual_inf === nothing
+        rstat = copy(st.gf)
+        _jteq_λ!(rstat, m, st.x, st.lamE)
+        dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
+    end
     scale = max(1.0, isempty(st.gf) ? 0.0 : maximum(abs, st.gf))
     if st.mu <= 1e-9 && primal_inf <= opts.tol && dual_inf <= max(100 * opts.tol, 1e-4)
         return (:converged, dual_inf, primal_inf)
@@ -1124,7 +1149,7 @@ function _feasibility_stage!(
     stage_cons_buf = m.jump === nothing ? nothing :
         zeros(Float64, m.n_jump_ineq + m.n_jump_eq)
     fθ = z -> _violation_objective(m, z; ε=ε, buf=stage_cons_buf)
-    fθ_last = Ref(0.0)
+    fθ_last = Ref{Float64}(0.0)
     f! = z -> begin
         objval = if m.obj === nothing
             0.0
@@ -1132,10 +1157,10 @@ function _feasibility_stage!(
             m.jump.objective_sign *
                 NonconvexCore.jump_objective_value(m.jump, z)
         else
-            Float64(m.obj(z))
+            m.obj(z)::Real
         end
         fθval = fθ(z)
-        fθ_last[] = fθval
+        fθval isa Float64 && (fθ_last[] = fθval)
         val = fθval + wstage * m.obj_scale * objval
         if x_ref !== nothing && prox != 0.0
             val += 0.5 * prox * sum(abs2, z .- x_ref)
@@ -1434,7 +1459,9 @@ function _ipm_solve!(
         if primal_inf <= opts.tol && kkt_inf <= max(100 * opts.tol, 1e-4) && st.mu <= 1e-9
             return _final_result(m, st, :converged, iter, opts)
         end
-        ostatus, dual_inf, primal_inf = _outer_update!(m, st, opts, iter, t0)
+        ostatus, dual_inf, primal_inf = _outer_update!(
+            m, st, opts, iter, t0; dual_inf=kkt_inf, primal_inf=primal_inf
+        )
         ostatus === :continue || return _final_result(m, st, ostatus, iter, opts)
         # practical convergence once the barrier has essentially vanished:
         # when the inner Newton has genuinely stalled (frozen objective) at

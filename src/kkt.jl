@@ -41,6 +41,13 @@ mutable struct IPMState
     dense_work::Any
     merit_g::Vector{Float64}
     theta_upper::Float64
+    # cached evaluation state (x, mu) from _refresh_barrier_state!: lets the
+    # next inner Newton step reuse the just-evaluated gradient/constraints
+    # and KKT right-hand side instead of recomputing them at the same point
+    eval_valid::Bool
+    eval_mu::Float64
+    cached_dual::Float64
+    cached_primal::Float64
 end
 
 function IPMState(m::IPMModel, x::Vector{Float64}, mu::Float64)
@@ -71,6 +78,10 @@ function IPMState(m::IPMModel, x::Vector{Float64}, mu::Float64)
         m.jump === nothing ? Float64[] :
             zeros(Float64, m.jump.nineq + m.jump.neq),
         1.0e4,
+        false,
+        NaN,
+        0.0,
+        0.0,
     )
     return st
 end
