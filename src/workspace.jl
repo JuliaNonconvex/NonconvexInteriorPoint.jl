@@ -1134,7 +1134,7 @@ function _feasibility_stage!(
     deadline::Float64=Inf,
 )
     max_iter > 0 || return nothing
-    _strictly_feasible_zone(m, x) && stop_tol === nothing && return nothing
+    _strictly_feasible_zone(m, x; slacked=slacked) && stop_tol === nothing && return nothing
     # a weak objective pull on the violation minimization: the pure
     # violation measure can land in a poor feasible basin (the stage IS the
     # basin-chooser for infeasible starts); the weight is small enough to
@@ -1148,7 +1148,9 @@ function _feasibility_stage!(
         (slacked ? opts.slacked_feasibility_margin : opts.feasibility_margin) : margin
     stage_cons_buf = m.jump === nothing ? nothing :
         zeros(Float64, m.n_jump_ineq + m.n_jump_eq)
-    fθ = z -> _violation_objective(m, z; ε=ε, buf=stage_cons_buf)
+    fθ = z -> _violation_objective(
+        m, z; ε=ε, slacked=slacked, buf=stage_cons_buf
+    )
     fθ_last = Ref{Float64}(0.0)
     f! = z -> begin
         objval = if m.obj === nothing
@@ -1178,7 +1180,7 @@ function _feasibility_stage!(
     # instead of falling back to a costly MINRES solve.
     δ_sparse = 1e-10
     stage_work = (m.jump !== nothing && m.n > 512) ?
-        _StageSparseWorkspace(m) : nothing
+        _StageSparseWorkspace(m; slacked=slacked) : nothing
     stage_chol = nothing
     stage_chol_ptr = nothing
     stage_chol_row = nothing
@@ -1189,10 +1191,14 @@ function _feasibility_stage!(
         Hs_pre = nothing
         if m.jump !== nothing && m.n > 512
             Hs_pre = _jump_stage_gradient_hessian_sparse!(
-                g, m, x, wstage; ε=ε, x_ref=x_ref, prox=prox, work=stage_work
+                g, m, x, wstage; ε=ε, x_ref=x_ref, prox=prox,
+                work=stage_work, slacked=slacked,
             )
         elseif m.jump !== nothing
-            _jump_stage_gradient!(g, m, x, wstage; ε=ε, x_ref=x_ref, prox=prox)
+            _jump_stage_gradient!(
+                g, m, x, wstage; ε=ε, x_ref=x_ref, prox=prox,
+                slacked=slacked,
+            )
         else
             _, gr = value_gradient(f!, x)
             gr === nothing && return nothing
@@ -1244,7 +1250,8 @@ function _feasibility_stage!(
         end
         if m.jump !== nothing && m.n <= 512
             Hd = _jump_violation_hessian!(
-                Matrix{Float64}(undef, m.n, m.n), m, x, wstage; ε=ε, prox=prox
+                Matrix{Float64}(undef, m.n, m.n), m, x, wstage;
+                ε=ε, prox=prox, slacked=slacked,
             )
             for retry in 1:7
                 okd = try
@@ -1267,7 +1274,10 @@ function _feasibility_stage!(
             # loop must not fall back to the closure operator for them.
             for _ in 1:7
                 op = if m.jump !== nothing
-                    ViolationHessianOp(m, x, δ, m.n; w=wstage, ε=ε, prox=prox)
+                    ViolationHessianOp(
+                        m, x, δ, m.n; w=wstage, ε=ε, prox=prox,
+                        slacked=slacked,
+                    )
                 else
                     ViolationHessianOp(f!, x, δ, m.n)
                 end
@@ -1556,19 +1566,16 @@ end
 function _full_jacobian_sparse(m::IPMModel, x::AbstractVector)
     nji, nje = m.jump === nothing ? (0, 0) : (m.n_jump_ineq, m.n_jump_eq)
     parts = SparseMatrixCSC{Float64,Int}[]
-    if m.jump !== nothing
-        Jj = NonconvexCore.jump_jacobian(m.jump, x)
-        if nji > 0
-            push!(parts, Jj[1:m.jump.nineq, :])
-        end
+    Jj = m.jump === nothing ? nothing : NonconvexCore.jump_jacobian(m.jump, x)
+    if Jj !== nothing && nji > 0
+        push!(parts, Jj[1:m.jump.nineq, :])
     end
     for c in m.nlineqs[(nji > 0 ? 2 : 1):end]
         _, J = value_jacobian(c, x)
         push!(parts, sparse(J))
     end
     m.linAineq !== nothing && push!(parts, m.linAineq)
-    if m.jump !== nothing && nje > 0
-        Jj = NonconvexCore.jump_jacobian(m.jump, x)
+    if Jj !== nothing && nje > 0
         push!(parts, Jj[(m.jump.nineq + 1):(m.jump.nineq + m.jump.neq), :])
     end
     for c in m.nleqs[(nje > 0 ? 2 : 1):end]

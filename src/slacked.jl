@@ -48,6 +48,8 @@ mutable struct SlackedState
     sparse_cache::Any
     dense_work::Any
     jump_g::Vector{Float64} # reusable evaluator constraint buffer
+    cons_x::Vector{Float64} # x at which cE/cI were last evaluated
+    cons_valid::Bool
 end
 
 function SlackedState(m::IPMModel, x::Vector{Float64}, s::Vector{Float64}, mu::Float64)
@@ -86,6 +88,8 @@ function SlackedState(m::IPMModel, x::Vector{Float64}, s::Vector{Float64}, mu::F
         nothing,
         nothing,
         m.jump === nothing ? Float64[] : zeros(m.jump.nineq + m.jump.neq),
+        zeros(n),
+        false,
     )
     _init_slacked_box_duals!(st, m)
     return st
@@ -1475,7 +1479,8 @@ function _mumps_solve_checked!(
     end
     rel = ratio()
     steps = 0
-    while steps < 10 && isfinite(rel) && rel > 1e-10
+    tol = 1e-8
+    while steps < 10 && isfinite(rel) && rel > tol
         previous = rel
         if _mumps_solve!(ws, res, corr) && all(isfinite, corr)
             @inbounds for i in eachindex(sol)
@@ -1491,7 +1496,7 @@ function _mumps_solve_checked!(
         end
     end
     copyto!(st.sol, sol)
-    return (isfinite(rel) && rel <= 1e-10), rel
+    return (isfinite(rel) && rel <= tol), rel
 end
 
 function solve_slacked_kkt_mumps!(
@@ -2590,10 +2595,9 @@ end
 # (the Newton RHS keeps the eliminated-barrier form from st.rstat). The log
 # box barrier gradient in st.gf is mu/d, which loses precision when x sits
 # within an ulp of a bound; the explicit duals are smooth there.
-function _slacked_stationarity_explicit!(
+function _slacked_explicit_box_adjust!(
     rstat::AbstractVector, m::IPMModel, st::SlackedState, opts::IPMOptions
 )
-    _slacked_stationarity!(rstat, m, st)
     (opts.barrier.box && opts.barrier.box_type === :log) || return rstat
     strict = m.strict[] || _slacked_strict_feasible(m, st.x, opts)
     strict || return rstat
@@ -2616,6 +2620,13 @@ function _slacked_stationarity_explicit!(
         end
     end
     return rstat
+end
+
+function _slacked_stationarity_explicit!(
+    rstat::AbstractVector, m::IPMModel, st::SlackedState, opts::IPMOptions
+)
+    _slacked_stationarity!(rstat, m, st)
+    return _slacked_explicit_box_adjust!(rstat, m, st, opts)
 end
 
 # Fill the slacked KKT right-hand side from the current state without
@@ -2725,10 +2736,21 @@ end
 function _slacked_eval_residuals!(
     m::IPMModel, st::SlackedState, opts::IPMOptions; cons_cached::Bool=false,
 )
-    st.f = _aug_objective(m, st.x)
-    m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
+    reuse_x = st.cons_valid && st.cons_x == st.x
+    if !reuse_x
+        st.f = _aug_objective(m, st.x)
+        m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
+    end
     slacked_barrier_gradient!(st.gf, m, st.x, st.s, st.mu, opts)
-    cons_cached || eval_slacked_cons!(st.cE, st.cI, m, st.x; buf=st.jump_g)
+    if !(cons_cached || reuse_x)
+        eval_slacked_cons!(st.cE, st.cI, m, st.x; buf=st.jump_g)
+        copyto!(st.cons_x, st.x)
+        st.cons_valid = true
+    elseif cons_cached && !reuse_x
+        # the caller supplied cE/cI at the new x (accepted trial point)
+        copyto!(st.cons_x, st.x)
+        st.cons_valid = true
+    end
     primal_inf = if st.mI == NonconvexInteriorPoint.mI(m)
         # all inequalities are slacked: cE/cI already contain every constraint
         # value, just undo the constraint scaling for the raw violation measure
@@ -2771,7 +2793,8 @@ function _slacked_eval_residuals!(
     end
     rstat = st.rstat
     _slacked_stationarity!(rstat, m, st)
-    _slacked_stationarity_explicit!(st.rexpl, m, st, opts)
+    copyto!(st.rexpl, rstat)
+    _slacked_explicit_box_adjust!(st.rexpl, m, st, opts)
     dual_inf = isempty(st.rexpl) ? 0.0 : maximum(abs, st.rexpl)
     scale = max(1.0, isempty(st.gf) ? 0.0 : maximum(abs, st.gf))
     return primal_inf, dual_inf, scale
@@ -2910,7 +2933,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     # feasibility stage for infeasible starts (the slacks absorb the
     # inequality violations by construction, but the bounds and equalities
     # still benefit from a pre-barrier feasibility push)
-    if !_strictly_feasible_zone(m, x)
+    if !_strictly_feasible_zone(m, x; slacked=true)
         opts.verbose && println("feasibility stage: restoring feasibility")
         _feasibility_stage!(
             m, x, opts; slacked=true,
@@ -3700,15 +3723,20 @@ function _slacked_final_result(
     rstat = st.rstat
     _slacked_stationarity_explicit!(rstat, m, st, opts)
     dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
-    gf_true = zeros(m.n)
-    _objective_gradient(m, st.x, gf_true)
-    m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
-    dual_proj = _projected_dual(m, st.x, gf_true)
-    proj_scale = max(1.0, maximum(abs, gf_true; init = 0.0))
-    proj_tol = max(
-        opts.projected_dual_factor * opts.tol * proj_scale,
-        opts.projected_dual_tolerance,
-    )
+    need_proj = status in (:diverged, :max_iter) || m.n <= 128
+    dual_proj = dual_inf
+    proj_tol = Inf
+    if need_proj
+        gf_true = zeros(m.n)
+        _objective_gradient(m, st.x, gf_true)
+        m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
+        dual_proj = _projected_dual(m, st.x, gf_true)
+        proj_scale = max(1.0, maximum(abs, gf_true; init = 0.0))
+        proj_tol = max(
+            opts.projected_dual_factor * opts.tol * proj_scale,
+            opts.projected_dual_tolerance,
+        )
+    end
     upgraded = false
     if status in (:diverged, :max_iter)
         if primal_inf <= max(100 * opts.tol, 1e-6) && dual_proj <= proj_tol

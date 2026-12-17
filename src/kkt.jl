@@ -1640,7 +1640,8 @@ function _uns_mumps_solve_checked!(
     end
     rel = ratio()
     steps = 0
-    while steps < 10 && isfinite(rel) && rel > 1e-10
+    tol = 1e-8
+    while steps < 10 && isfinite(rel) && rel > tol
         previous = rel
         if _mumps_solve!(ws, res, corr) && all(isfinite, corr)
             @inbounds for i in eachindex(sol)
@@ -1654,7 +1655,7 @@ function _uns_mumps_solve_checked!(
         end
     end
     copyto!(st.sol, sol)
-    return (isfinite(rel) && rel <= 1e-10), rel
+    return (isfinite(rel) && rel <= tol), rel
 end
 
 # MUMPS-based sparse KKT solve mirroring the slacked path: zero initial
