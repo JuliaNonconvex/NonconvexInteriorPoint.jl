@@ -39,10 +39,19 @@
     @NLconstraint(jm, x[1]^2 + x[2] - 1.0 <= 0)
     @NLconstraint(jm, x[1] * x[2] - 0.2 <= 0)
     @NLconstraint(jm, x[1] + 2.0 * x[2] - 0.4 == 0)
-    dm = NonconvexCore.DictModel(jm; ineq_flags=:slackme)
-    rj_hy = optimize(dm, IPMAlg(); options=IPMOptions(barrier=BarrierSelection(labels=:slackme)))
-    rj_sl = optimize(dm, IPMAlg(); options=IPMOptions(slacks=true))
-    @test rj_hy.status == :converged
-    @test rj_sl.status == :converged
-    @test collect(values(rj_hy.minimizer)) ≈ collect(values(rj_sl.minimizer)) atol = 1e-4
+    # Label propagation through DictModel is available on current
+    # NonconvexCore; released 2.3.2 does not accept the ineq_flags kwarg.
+    dm = try
+        NonconvexCore.DictModel(jm; ineq_flags=:slackme)
+    catch err
+        err isa MethodError || rethrow()
+        nothing
+    end
+    if dm !== nothing
+        rj_hy = optimize(dm, IPMAlg(); options=IPMOptions(barrier=BarrierSelection(labels=:slackme)))
+        rj_sl = optimize(dm, IPMAlg(); options=IPMOptions(slacks=true))
+        @test rj_hy.status == :converged
+        @test rj_sl.status == :converged
+        @test collect(values(rj_hy.minimizer)) ≈ collect(values(rj_sl.minimizer)) atol = 1e-4
+    end
 end
