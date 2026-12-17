@@ -584,6 +584,177 @@ function _jump_slacked_jacobian(m::IPMModel, x::AbstractVector)
     return Jsl
 end
 
+# Pure-evaluator JuMP model fast path for the exact-penalty merit: one
+# evaluator constraint-value pass, reusable scratch buffer, no temporary
+# vectors for the barrier rows or constraint copies.
+function _can_fast_jump_merit(m::IPMModel, opts::IPMOptions)
+    m.jump === nothing && return false
+    m.jump_obj || return false
+    jm = m.jump
+    m.n_jump_ineq == jm.nineq || return false
+    m.n_jump_eq == jm.neq || return false
+    length(m.nlineqs) == (jm.nineq > 0 ? 1 : 0) || return false
+    length(m.nleqs) == (jm.neq > 0 ? 1 : 0) || return false
+    isempty(m.setcons) || return false
+    isempty(m.relaxed_eqs) || return false
+    isempty(m.relaxed_ineqs) || return false
+    m.linAineq === nothing || return false
+    (jm.nineq == 0 || all(m.nlineq_barrier)) || return false
+    return true
+end
+
+function _jump_penalty_merit(
+    m::IPMModel,
+    st::IPMState,
+    x::AbstractVector,
+    opts::IPMOptions,
+    ν::Float64,
+    gvals::Vector{Float64},
+)
+    jm = m.jump
+    sel = opts.barrier
+    f = m.obj_scale * (
+        m.jump_obj ?
+        jm.objective_sign * Float64(NonconvexCore.jump_objective_value(jm, x)) :
+        (m.obj === nothing ? 0.0 : Float64(m.obj(x)))
+    )
+    isfinite(f) || return Inf
+    φ = f
+    nineq, neq = jm.nineq, jm.neq
+    length(gvals) == nineq + neq || resize!(gvals, nineq + neq)
+    NonconvexCore.jump_constraint_values!(jm, gvals, x)
+    ε = 1e-6
+    feasible = true
+    @inbounds for i in 1:nineq
+        gvals[i] > -ε && (feasible = false)
+    end
+    if sel.box
+        @inbounds for i in 1:m.n
+            m.fixed_bounds[i] && continue
+            isfinite(m.xl[i]) && (x[i] - m.xl[i] <= ε && (feasible = false))
+            isfinite(m.xu[i]) && (m.xu[i] - x[i] <= ε && (feasible = false))
+        end
+    end
+    if m.strict[] || feasible
+        @inbounds for i in 1:nineq
+            v = gvals[i]
+            v < 0 || return Inf
+            φ += _scalar_barrier(-v, st.mu, sel.ineq_type)
+        end
+        if sel.box
+            @inbounds for i in 1:m.n
+                m.fixed_bounds[i] && continue
+                if isfinite(m.xl[i])
+                    d = x[i] - m.xl[i]
+                    d <= 0 && return Inf
+                    φ += _scalar_barrier(d, st.mu, sel.box_type)
+                end
+                if isfinite(m.xu[i])
+                    d = m.xu[i] - x[i]
+                    d <= 0 && return Inf
+                    φ += _scalar_barrier(d, st.mu, sel.box_type)
+                end
+            end
+        end
+    else
+        @inbounds for i in 1:nineq
+            φ += st.mu * _log_barrier_ext(-gvals[i], ε)
+        end
+        if sel.box
+            @inbounds for i in 1:m.n
+                m.fixed_bounds[i] && continue
+                isfinite(m.xl[i]) &&
+                    (φ += st.mu * _log_barrier_ext(x[i] - m.xl[i], ε))
+                isfinite(m.xu[i]) &&
+                    (φ += st.mu * _log_barrier_ext(m.xu[i] - x[i], ε))
+            end
+        end
+    end
+    pen = 0.0
+    @inbounds for i in 1:neq
+        pen += abs(gvals[nineq + i])
+    end
+    if m.linAeq !== nothing
+        r = m.linAeq * x .- m.linbeq
+        pen += sum(abs, r)
+    end
+    return φ + ν * pen
+end
+
+# Sparse equality-Jacobian products for JuMP-converted models (avoid
+# materializing dense equality Jacobians on the sparse KKT path).
+function _jump_eq_jac_mul!(
+    out::AbstractVector, m::IPMModel, x::AbstractVector, dx::AbstractVector
+)
+    jm = m.jump
+    nje = m.n_jump_eq
+    fill!(out, 0.0)
+    if nje > 0
+        J = NonconvexCore.jump_jacobian(jm, x)
+        row0 = jm.nineq
+        if J isa SparseMatrixCSC
+            @inbounds for col in 1:size(J, 2)
+                xj = dx[col]
+                for p in nzrange(J, col)
+                    row = J.rowval[p]
+                    if row > row0 && row <= row0 + nje
+                        out[row - row0] += J.nzval[p] * xj
+                    end
+                end
+            end
+        else
+            mul!(view(out, 1:nje), view(J, (row0 + 1):(row0 + nje), :), dx)
+        end
+    end
+    offset = nje + 1
+    for c in m.nleqs[(nje > 0 ? 2 : 1):end]
+        d = getdim(c)
+        out[offset:(offset + d - 1)] .= jacprod(c, x, dx)
+        offset += d
+    end
+    if m.linAeq !== nothing
+        mul!(view(out, offset:(offset + size(m.linAeq, 1) - 1)), m.linAeq, dx)
+    end
+    return out
+end
+
+function _jump_eq_jac_tmul!(
+    r::AbstractVector, m::IPMModel, x::AbstractVector, lamE::AbstractVector
+)
+    jm = m.jump
+    isempty(lamE) && return r
+    nje = m.n_jump_eq
+    if nje > 0
+        J = NonconvexCore.jump_jacobian(jm, x)
+        row0 = jm.nineq
+        if J isa SparseMatrixCSC
+            @inbounds for col in 1:size(J, 2)
+                s = 0.0
+                for p in nzrange(J, col)
+                    row = J.rowval[p]
+                    if row > row0 && row <= row0 + nje
+                        s += J.nzval[p] * lamE[row - row0]
+                    end
+                end
+                r[col] += s
+            end
+        else
+            Jeq = view(J, (row0 + 1):(row0 + nje), :)
+            mul!(r, transpose(Jeq), view(lamE, 1:nje), 1.0, 1.0)
+        end
+    end
+    offset = nje + 1
+    for c in m.nleqs[(nje > 0 ? 2 : 1):end]
+        d = getdim(c)
+        jtprod!(r, c, x, view(lamE, offset:(offset + d - 1)))
+        offset += d
+    end
+    if m.linAeq !== nothing
+        mul!(r, m.linAeq', view(lamE, offset:length(lamE)), 1.0, 1.0)
+    end
+    return r
+end
+
 # The equality rows of the shared evaluator's Jacobian (JuMP-converted
 # models): for the KKT operators' J_E blocks.
 function _jump_eq_jacobian(m::IPMModel, x::AbstractVector)
@@ -614,24 +785,7 @@ end
 function _jump_jteq_λ!(
     r::AbstractVector, m::IPMModel, x::AbstractVector, lamE::AbstractVector
 )
-    jm = m.jump
-    isempty(lamE) && return r
-    nje = m.n_jump_eq
-    if nje > 0
-        J = NonconvexCore.jump_jacobian(jm, x)
-        Jeq = J[(jm.nineq + 1):end, :]
-        r .+= Jeq' * view(lamE, 1:nje)
-    end
-    offset = nje + 1
-    for c in m.nleqs[(nje > 0 ? 2 : 1):end]
-        d = getdim(c)
-        jtprod!(r, c, x, view(lamE, offset:(offset + d - 1)))
-        offset += d
-    end
-    if m.linAeq !== nothing # fixed-variable pins live in the linear block
-        r .+= m.linAeq' * view(lamE, offset:length(lamE))
-    end
-    return r
+    return _jump_eq_jac_tmul!(r, m, x, lamE)
 end
 
 # The stage's objective-weighted violation: a weak pull toward the lower

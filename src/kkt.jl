@@ -39,6 +39,7 @@ mutable struct IPMState
     rhs::Vector{Float64}
     sol::Vector{Float64}
     dense_work::Any
+    merit_g::Vector{Float64}
 end
 
 function IPMState(m::IPMModel, x::Vector{Float64}, mu::Float64)
@@ -66,6 +67,8 @@ function IPMState(m::IPMModel, x::Vector{Float64}, mu::Float64)
         zeros(N),
         zeros(N),
         nothing,
+        m.jump === nothing ? Float64[] :
+            zeros(Float64, m.jump.nineq + m.jump.neq),
     )
     return st
 end
@@ -343,13 +346,16 @@ end
 function penalty_merit(
     m::IPMModel, st::IPMState, x::AbstractVector, opts::IPMOptions; ν=nothing
 )
+    ν = ν === nothing ? max(1.0, maximum(abs, st.lamE; init=0.0) + 10.0) : ν
+    if m.jump !== nothing && _can_fast_jump_merit(m, opts)
+        return _jump_penalty_merit(m, st, x, opts, ν, st.merit_g)
+    end
     φ = barrier_objective(m, x, st.mu, opts)
     isfinite(φ) || return Inf
     cE = zeros(st.mE)
     cI = zeros(st.mI)
     eval_nonlinear_cons!(cE, cI, m, x)
     eval_linear_cons!(cE, cI, m, x)
-    ν = ν === nothing ? max(1.0, maximum(abs, st.lamE; init=0.0) + 10.0) : ν
     return φ + ν * sum(abs, cE)
 end
 
@@ -841,6 +847,25 @@ mutable struct SparseKKTCache
     F::Any # LDLFactorizations.LDLFactorization
     vals::Vector{Float64}
     N::Int
+    colptr::Vector{Int}
+    # Symmetric upper-triangle MUMPS view of the cached KKT pattern.
+    mumps_irn::Vector{Int32}
+    mumps_jcn::Vector{Int32}
+    mumps_K_pos::Vector{Int}
+    mumps_primal_diag::Vector{Int}
+    mumps_eq_diag::Vector{Int}
+    mumps_ws::Any
+    mumps_valid::Bool
+end
+
+function _sparse_colptr(I::AbstractVector{<:Integer}, J::AbstractVector{<:Integer}, N::Int)
+    cp = zeros(Int, N + 1)
+    @inbounds for j in J
+        cp[j + 1] += 1
+    end
+    cumsum!(cp, cp)
+    cp .+= 1
+    return cp
 end
 
 function _sparse_kkt_cache(m::IPMModel, st::IPMState)
@@ -909,7 +934,11 @@ function _sparse_kkt_cache(m::IPMModel, st::IPMState)
     F = LDLFactorizations.ldl(
         Symmetric(sparse(I[iu], J[iu], ones(length(iu)), N, N))
     )
-    return SparseKKTCache(I, J, pos, F, zeros(length(I)), N)
+    cp = _sparse_colptr(I, J, N)
+    return SparseKKTCache(
+        I, J, pos, F, zeros(length(I)), N, cp,
+        Int32[], Int32[], Int[], Int[], Int[], nothing, false,
+    )
 end
 
 # Sparse KKT assembly and solve for JuMP-converted models (the Jacobian
@@ -995,7 +1024,11 @@ function _fill_kkt_sparse!(
     @inbounds for i in 1:mE
         v[pos[(n + i, n + i)]] -= δc
     end
-    return sparse(cache.I, cache.J, cache.vals, cache.N, cache.N)
+    # fixed CSC pattern preserving explicit structural zeros (diagonal
+    # regularization slots and evaluator entries that happen to vanish)
+    return SparseMatrixCSC(
+        cache.N, cache.N, cache.colptr, cache.I, copy(cache.vals)
+    )
 end
 
 function assemble_kkt_sparse!(
@@ -1304,6 +1337,195 @@ function solve_kkt_sparse_generic!(st::IPMState, m::IPMModel, opts::IPMOptions; 
     return false
 end
 
+# Build (once per cache) the symmetric MUMPS pattern and diagonal slot maps
+# from the fixed sparse KKT cache. The unslacked normal equations have no
+# explicit slack block; the equality diagonal carries the dual regularization
+# and the primal diagonal carries the inertia-controlling primal shift.
+function _get_uns_mumps_ws!(
+    cache::SparseKKTCache, n::Int, mE::Int, K::SparseMatrixCSC
+)
+    if cache.mumps_ws === nothing
+        irn = Int32[]
+        jcn = Int32[]
+        kpos = Int[]
+        pd = Int[]
+        ed = Int[]
+        N = cache.N
+        @inbounds for col in 1:N
+            for p in nzrange(K, col)
+                row = K.rowval[p]
+                if row >= col
+                    push!(irn, Int32(row))
+                    push!(jcn, Int32(col))
+                    push!(kpos, p)
+                end
+                if row == col
+                    row <= n ? push!(pd, p) : push!(ed, p)
+                end
+            end
+        end
+        length(pd) == n && length(ed) == mE || return nothing
+        ws = _MumpsWorkspace(N, irn, jcn)
+        cache.mumps_irn = irn
+        cache.mumps_jcn = jcn
+        cache.mumps_K_pos = kpos
+        cache.mumps_primal_diag = pd
+        cache.mumps_eq_diag = ed
+        cache.mumps_ws = ws
+        cache.mumps_valid = false
+    end
+    ws = cache.mumps_ws::_MumpsWorkspace
+    ws.initialized || _mumps_initialize!(ws)
+    return ws
+end
+
+function _uns_mumps_load_values!(
+    cache::SparseKKTCache, ws::_MumpsWorkspace, K::SparseMatrixCSC
+)
+    @inbounds for i in eachindex(cache.mumps_K_pos)
+        ws.a[i] = K.nzval[cache.mumps_K_pos[i]]
+    end
+    return ws
+end
+
+function _uns_mumps_solve_checked!(
+    st::IPMState, K::SparseMatrixCSC, ws::_MumpsWorkspace
+)
+    N = length(st.rhs)
+    sol = zeros(Float64, N)
+    ok = _mumps_solve!(ws, st.rhs, sol)
+    ok && all(isfinite, sol) || return false, Inf
+    res = similar(sol)
+    corr = similar(sol)
+    rhs_norm = maximum(abs, st.rhs; init = 0.0)
+    ratio = function ()
+        mul!(res, K, sol)
+        @inbounds for i in eachindex(res)
+            res[i] = st.rhs[i] - res[i]
+        end
+        rn = maximum(abs, res; init = 0.0)
+        sn = maximum(abs, sol; init = 0.0)
+        (rhs_norm + sn == 0.0) ? rn : rn / (min(sn, 1e6 * rhs_norm) + rhs_norm)
+    end
+    rel = ratio()
+    steps = 0
+    while steps < 10 && isfinite(rel) && rel > 1e-10
+        previous = rel
+        if _mumps_solve!(ws, res, corr) && all(isfinite, corr)
+            @inbounds for i in eachindex(sol)
+                sol[i] += corr[i]
+            end
+            steps += 1
+            rel = ratio()
+            isfinite(rel) && 0.999999999 * previous < rel && break
+        else
+            break
+        end
+    end
+    copyto!(st.sol, sol)
+    return (isfinite(rel) && rel <= 1e-10), rel
+end
+
+# MUMPS-based sparse KKT solve mirroring the slacked path: zero initial
+# regularization, a small dual shift only when singular/missing-negative
+# inertia, and primal-shift escalation to recover the (n, mE) inertia.
+function _solve_kkt_sparse_mumps!(
+    st::IPMState, m::IPMModel, opts::IPMOptions, cache::SparseKKTCache,
+    δc0::Float64,
+)
+    n, mE = st.n, st.mE
+    K = _fill_kkt_sparse!(cache, m, st, opts, 0.0, 0.0)
+    ws = _get_uns_mumps_ws!(cache, n, mE, K)
+    ws === nothing && return false
+    δw = 0.0
+    δc = 0.0
+    previous_primal = ws.prev_primal_reg
+    dual_active = false
+    pivtol = 1e-6
+    piv_tried = false
+    _mumps_set_pivtol!(ws, pivtol)
+    cache.mumps_valid = false
+    for attempt in 1:80
+        _uns_mumps_load_values!(cache, ws, K)
+        status = _mumps_factorize!(ws)
+        status === :error && return false
+        if status === :singular
+            pos, neg, zero = 0, 0, cache.N
+            singular = true
+            missing_neg = true
+            missing_pos = true
+        else
+            pos, neg, zero = _mumps_inertia(ws)
+            singular = zero > 0
+            missing_neg = neg < mE
+            missing_pos = pos < n
+            if pos == n && neg == mE && zero == 0
+                ok_sol, rel = _uns_mumps_solve_checked!(st, K, ws)
+                if ok_sol || (isfinite(rel) && rel <= 1e-5 && piv_tried)
+                    δw > 0.0 && (ws.prev_primal_reg = δw)
+                    cache.mumps_valid = true
+                    opts.verbose && attempt > 1 && println(
+                        "  uns mumps KKT attempt=", attempt, " relres=", rel,
+                        " pw=", δw, " dc=", δc,
+                    )
+                    return true
+                end
+                if !piv_tried && pivtol < 1e-1 - eps(Float64)
+                    pivtol = min(1e-1, max(pivtol * 10.0, 1e-6))
+                    _mumps_set_pivtol!(ws, pivtol)
+                    piv_tried = true
+                    continue
+                end
+                if isfinite(rel) && rel <= 1e-5
+                    δw > 0.0 && (ws.prev_primal_reg = δw)
+                    cache.mumps_valid = true
+                    opts.verbose && attempt > 1 && println(
+                        "  uns mumps KKT attempt=", attempt, " relres=", rel,
+                        " pw=", δw, " dc=", δc,
+                    )
+                    return true
+                end
+                singular = true
+                missing_neg = false
+                missing_pos = true
+            end
+        end
+        dual_added = false
+        dual_value = δc0 > 0.0 ? 1e-8 * st.mu^0.25 : 0.0
+        if (singular || missing_neg) && !dual_active && dual_value > 0.0
+            δc = dual_value
+            dual_active = true
+            dual_added = true
+            @inbounds for p in cache.mumps_eq_diag
+                K.nzval[p] -= δc
+            end
+            piv_tried = false
+            pivtol = 1e-6
+            _mumps_set_pivtol!(ws, pivtol)
+        end
+        if missing_pos || !dual_added
+            old_δw = δw
+            if δw == 0.0
+                δw = previous_primal == 0.0 ? 1e-4 :
+                    max(1e-20, previous_primal / 3.0)
+            elseif previous_primal == 0.0 || attempt > 8
+                δw *= 100.0
+            else
+                δw *= 8.0
+            end
+            δw > 1e20 && return false
+            dδw = δw - old_δw
+            @inbounds for p in cache.mumps_primal_diag
+                K.nzval[p] += dδw
+            end
+            piv_tried = false
+            pivtol = 1e-6
+            _mumps_set_pivtol!(ws, pivtol)
+        end
+    end
+    return false
+end
+
 function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8)
     n = st.n
     δc = δc0
@@ -1314,6 +1536,13 @@ function solve_kkt_sparse!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Fl
         c
     else
         m.kkt_cache::SparseKKTCache
+    end
+    # MUMPS is the preferred symmetric-indefinite backend (same path as the
+    # slacked solver); fall back to the scaled LDL solve if unavailable or
+    # factorization fails.
+    try
+        _solve_kkt_sparse_mumps!(st, m, opts, cache, δc0) && return true
+    catch
     end
     for trial in 1:14
         K = _fill_kkt_sparse!(cache, m, st, opts, δw, δc)

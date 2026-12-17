@@ -128,6 +128,14 @@ function _can_use_sparse_kkt(m::IPMModel, opts::IPMOptions; slacked::Bool=false)
     return true
 end
 
+# Whether _newton_barrier_step! will solve the direct KKT system via a
+# sparse path (so the dense equality Jacobian st.J is not needed).
+function _direct_sparse_kkt(m::IPMModel, st::IPMState, opts::IPMOptions)
+    st.n + st.mE > 600 || return false
+    return _can_use_sparse_kkt(m, opts) ||
+        _can_use_generic_sparse_kkt(m, opts; slacked=false)
+end
+
 function _init_x!(x::Vector{Float64}, m::IPMModel, opts::IPMOptions)
     r = opts.bound_relax_factor
     @inbounds for i in 1:m.n
@@ -156,11 +164,16 @@ end
 
 # Equality-Jacobian-times-direction J_E dx (for the directional merit
 # derivative; the JuMP-converted models read it from the evaluator).
-function _jeq_prod(m::IPMModel, st, dx::AbstractVector, mode::Symbol)
+function _jeq_prod(
+    m::IPMModel, st, dx::AbstractVector, mode::Symbol; use_dense_j::Bool=false
+)
     isempty(st.cE) && return zeros(0)
     Jdx = zeros(st.mE)
     if m.jump !== nothing
-        mul!(Jdx, _jump_eq_jacobian(m, st.x), dx)
+        return _jump_eq_jac_mul!(Jdx, m, st.x, dx)
+    end
+    if use_dense_j && size(st.J) == (st.mE, st.n)
+        mul!(Jdx, st.J, dx)
         return Jdx
     end
     offset = 1
@@ -295,13 +308,38 @@ function _filter_acceptable(
     return true
 end
 
+# Directional derivative (right derivative) of the exact-penalty merit
+# φ_μ(x) + ν‖c_E(x)‖₁ along dx. With an unregularized Newton direction
+# J_E dx = -c_E this collapses to g'dx - ν‖c_E‖₁; when dual regularization is
+# active J_E dx differs from -c_E and the exact slope must use the actual
+# J_E dx (otherwise the line search tests against the wrong directional
+# derivative and rejects descent steps).
+function _penalty_directional_derivative(
+    gf::AbstractVector,
+    dx::AbstractVector,
+    cE::AbstractVector,
+    JEdx::AbstractVector,
+    ν::Float64,
+)
+    d = dot(gf, dx)
+    @inbounds for i in eachindex(cE)
+        ji = i <= length(JEdx) ? JEdx[i] : 0.0
+        ci = cE[i]
+        d += ν * (ci > 0.0 ? ji : (ci < 0.0 ? -ji : abs(ji)))
+    end
+    return d
+end
+
 # Filter backtracking on the Newton direction: return the accepted step
 # length (without moving the state); f-type steps (Armijo on the exact
 # penalty) leave the filter unchanged, θ-type steps augment it. On total
 # rejection, run the restoration phase (minimize the violation measure),
 # move the state to the restored point and return -1.0 as the sentinel for
 # "restoration accepted, no Newton step"; return 0.0 on failure.
-function _filter_backtrack!(m::IPMModel, st::IPMState, opts::IPMOptions, xt, dx)
+
+function _filter_backtrack!(
+    m::IPMModel, st::IPMState, opts::IPMOptions, xt, dx; use_dense_j::Bool=false
+)
     γ = opts.filter_gamma
     α = _bound_step(st.x, dx, m, opts)
     while α > 1e-14
@@ -314,7 +352,8 @@ function _filter_backtrack!(m::IPMModel, st::IPMState, opts::IPMOptions, xt, dx)
                 # θ-type step that augments the filter with the margin pair
                 ν = max(1.0, maximum(abs, st.lamE; init=0.0) + 10.0)
                 φ0 = penalty_merit(m, st, st.x, opts; ν=ν)
-                dφ = dot(st.gf, dx) - ν * sum(abs, st.cE)
+                JEdx_f = _jeq_prod(m, st, dx, :direct; use_dense_j=use_dense_j)
+                dφ = _penalty_directional_derivative(st.gf, dx, st.cE, JEdx_f, ν)
                 if !(φt + ν * θt <= φ0 + 1e-4 * α * dφ)
                     push!(st.filter, ((1 - γ) * θt, φt - γ * θt))
                 end
@@ -399,7 +438,8 @@ function _newton_barrier_step!(
     cE, cI = _slacks(m, st.x)
     copyto!(st.cE, cE)
     copyto!(st.cI, cI)
-    mode === :direct && assemble_jacobian!(st, m)
+    dense_j = mode === :direct && !_direct_sparse_kkt(m, st, opts)
+    dense_j && assemble_jacobian!(st, m)
 
     # switch to strict barriers once the iterate is feasible w.r.t. the
     # inequalities and bounds
@@ -442,7 +482,8 @@ function _newton_barrier_step!(
     # direction — detect it and re-solve with the dense factorization
     if mode !== :direct
         νchk = max(1.0, maximum(abs, st.lamE; init=0.0) + maximum(abs, dlam) + 10.0)
-        if dot(st.gf, dx) - νchk * sum(abs, st.cE) >= 0.0
+        JEdx_chk = _jeq_prod(m, st, dx, mode; use_dense_j=dense_j)
+        if _penalty_directional_derivative(st.gf, dx, st.cE, JEdx_chk, νchk) >= 0.0
             ok = solve_kkt_dense!(st, m, opts)
             ok || return (:fail, dual_inf, primal_inf)
             dx = _dx(st)
@@ -454,18 +495,23 @@ function _newton_barrier_step!(
     α = _bound_step(st.x, dx, m, opts)
     α0 = α
     h0 = isempty(st.cE) ? 0.0 : maximum(abs, st.cE)
-    # the exact-penalty weight must dominate the *next* multipliers λ + dλ,
+    # The exact-penalty weight must dominate the *next* multipliers λ + dλ,
     # not just the current ones (otherwise the Newton direction need not be
-    # a merit-descent direction)
-    ν = max(1.0, maximum(abs, st.lamE; init=0.0) + maximum(abs, dlam) + 10.0)
+    # a merit-descent direction). However when the equality multipliers are
+    # enormous (ill-scaled models) the linear penalty term multiplies the
+    # second-order equality residual of any finite trial step and can pin the
+    # line search to tiny steps (Maratos effect). Use a capped weight when it
+    # still yields a descent directional derivative, falling back to the full
+    # multiplier-based weight otherwise.
+    JEdx = _jeq_prod(m, st, dx, mode; use_dense_j=dense_j)
+    ν_full = max(1.0, maximum(abs, st.lamE; init=0.0) + maximum(abs, dlam) + 10.0)
+    ν = min(ν_full, 1.0e3)
+    dφ = _penalty_directional_derivative(st.gf, dx, st.cE, JEdx, ν)
+    if dφ >= 0.0 && ν < ν_full
+        ν = ν_full
+        dφ = _penalty_directional_derivative(st.gf, dx, st.cE, JEdx, ν)
+    end
     φ0 = penalty_merit(m, st, st.x, opts; ν=ν)
-    # Directional derivative of the exact-penalty merit as the theoretical
-    # upper bound g'd - ν‖cE‖₁: the linearized ‖cE + JEdx‖ variant
-    # overestimates the penalty change for nonlinear rows and rejects
-    # legitimate Newton corrections. The kink at cE = 0 is handled by the
-    # pure-dual bypass below instead.
-    JEdx = _jeq_prod(m, st, dx, mode)
-    dφ = dot(st.gf, dx) - ν * sum(abs, st.cE)
     accepted = false
     # A (near) pure-dual step, or a step that preserves the equalities to
     # first order (J_E dx ≈ 0): the exact-penalty merit is flat along dx and
@@ -486,7 +532,7 @@ function _newton_barrier_step!(
         end
     end
     if !accepted && opts.line_search === :filter
-        αf = _filter_backtrack!(m, st, opts, xt, dx)
+        αf = _filter_backtrack!(m, st, opts, xt, dx; use_dense_j=dense_j)
         if αf == -1.0
             accepted = true
             α = 0.0

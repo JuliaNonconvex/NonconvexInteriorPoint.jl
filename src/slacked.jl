@@ -1246,7 +1246,11 @@ function _slacked_sparse_cache(m::IPMModel, st::SlackedState)
     F = LDLFactorizations.ldl(
         Symmetric(sparse(I[iu], J[iu], ones(length(iu)), N, N))
     )
-    return SparseKKTCache(I, J, pos, F, zeros(length(I)), N)
+    cp = _sparse_colptr(I, J, N)
+    return SparseKKTCache(
+        I, J, pos, F, zeros(length(I)), N, cp,
+        Int32[], Int32[], Int[], Int[], Int[], nothing, false,
+    )
 end
 
 # The sparse slacked Jacobian in the dense layout [evaluator equality rows;
