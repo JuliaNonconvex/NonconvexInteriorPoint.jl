@@ -47,6 +47,7 @@ mutable struct SlackedState
     lu_valid::Bool
     sparse_cache::Any
     dense_work::Any
+    jump_g::Vector{Float64} # reusable evaluator constraint buffer
 end
 
 function SlackedState(m::IPMModel, x::Vector{Float64}, s::Vector{Float64}, mu::Float64)
@@ -84,6 +85,7 @@ function SlackedState(m::IPMModel, x::Vector{Float64}, s::Vector{Float64}, mu::F
         false,
         nothing,
         nothing,
+        m.jump === nothing ? Float64[] : zeros(m.jump.nineq + m.jump.neq),
     )
     _init_slacked_box_duals!(st, m)
     return st
@@ -863,14 +865,16 @@ end
 # Evaluate the equality constraints (all rows) and the slacked inequality
 # rows into preallocated vectors.
 function eval_slacked_cons!(
-    cE::AbstractVector, cI::AbstractVector, m::IPMModel, x::AbstractVector
+    cE::AbstractVector, cI::AbstractVector, m::IPMModel, x::AbstractVector;
+    buf::Union{Nothing,AbstractVector}=nothing,
 )
     if m.jump !== nothing
         # the evaluator computes the JuMP rows in one pass (they come first
         # in the layout); the native rows follow through their closures
         jm = m.jump
         nji, nje = m.n_jump_ineq, m.n_jump_eq
-        g = zeros(jm.nineq + jm.neq)
+        nvals = jm.nineq + jm.neq
+        g = (buf !== nothing && length(buf) >= nvals) ? buf : zeros(nvals)
         NonconvexCore.jump_constraint_values!(jm, g, x)
         nje > 0 && copyto!(view(cE, 1:jm.neq), view(g, (jm.nineq + 1):(jm.nineq + jm.neq)))
         pure_slacked_ineq = !any(m.nlineq_barrier) &&
@@ -2365,7 +2369,9 @@ function _slacked_soc!(
             htype_soc = false
             soc_ok = false
             if isfinite(φbt)
-                θt = _slacked_filter_theta!(cE_new, cI_new, m, xt, stt)
+                θt = _slacked_filter_theta!(
+                    cE_new, cI_new, m, xt, stt; buf=st.jump_g
+                )
                 β = opts.filter_beta
                 γ = opts.slacked_filter_gamma
                 pred = -αsoc * filter_ctx.dφbar
@@ -2398,7 +2404,7 @@ function _slacked_soc!(
             end
         end
         # update: r_soc = α_soc·r_soc + c(x_trial_soc)
-        eval_slacked_cons!(cE_new, cI_new, m, xt)
+        eval_slacked_cons!(cE_new, cI_new, m, xt; buf=st.jump_g)
         h_new = max(
             isempty(cE_new) ? 0.0 : maximum(abs, cE_new),
             isempty(cI_new) ? 0.0 : maximum(abs, cI_new .+ stt; init=0.0),
@@ -2713,7 +2719,7 @@ function _slacked_eval_residuals!(
     st.f = _aug_objective(m, st.x)
     m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
     slacked_barrier_gradient!(st.gf, m, st.x, st.s, st.mu, opts)
-    cons_cached || eval_slacked_cons!(st.cE, st.cI, m, st.x)
+    cons_cached || eval_slacked_cons!(st.cE, st.cI, m, st.x; buf=st.jump_g)
     primal_inf = if st.mI == NonconvexInteriorPoint.mI(m)
         # all inequalities are slacked: cE/cI already contain every constraint
         # value, just undo the constraint scaling for the raw violation measure
@@ -2810,9 +2816,10 @@ end
 # WB / IPOPT filter: progress infeasibility (L1 of the slacked constraint
 # residuals cE and cI + s) and filtered barrier-objective measure.
 function _slacked_filter_theta!(
-    cE::AbstractVector, cI::AbstractVector, m::IPMModel, x::AbstractVector, s::AbstractVector
+    cE::AbstractVector, cI::AbstractVector, m::IPMModel, x::AbstractVector, s::AbstractVector;
+    buf::Union{Nothing,AbstractVector}=nothing,
 )
-    eval_slacked_cons!(cE, cI, m, x)
+    eval_slacked_cons!(cE, cI, m, x; buf=buf)
     tE = isempty(cE) ? 0.0 : sum(abs, cE)
     tI = isempty(cI) ? 0.0 : sum(abs, cI .+ s)
     return tE + tI
@@ -2935,7 +2942,9 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     slacked_filter = Tuple{Float64,Float64}[]
     _theta0_work = zeros(mE)
     _thetaI_work = zeros(mI)
-    initial_theta = _slacked_filter_theta!(_theta0_work, _thetaI_work, m, st.x, st.s)
+    initial_theta = _slacked_filter_theta!(
+        _theta0_work, _thetaI_work, m, st.x, st.s; buf=st.jump_g
+    )
     theta_upper = max(opts.filter_upper_bound, opts.filter_upper_bound_factor * initial_theta)
     theta_min = opts.filter_small_infeasibility_factor * max(1.0, initial_theta)
     filter_mu = st.mu
@@ -3195,7 +3204,9 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
             _relax_bounds_around!(m, xt, st.mu)
             φt = slacked_barrier_value(m, xt, stt, st.mu, opts)
             if isfinite(φt) && all(>(0.0), stt)
-                θt = _slacked_filter_theta!(cE_trial, cI_trial, m, xt, stt)
+                θt = _slacked_filter_theta!(
+                    cE_trial, cI_trial, m, xt, stt; buf=st.jump_g
+                )
                 cons_valid = true
                 β = opts.filter_beta
                 γ = opts.slacked_filter_gamma
@@ -3258,7 +3269,9 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                 if is_filter
                     φbt = slacked_barrier_value(m, xt, stt, st.mu, opts)
                     if isfinite(φbt)
-                        θt = _slacked_filter_theta!(cE_trial, cI_trial, m, xt, stt)
+                        θt = _slacked_filter_theta!(
+                    cE_trial, cI_trial, m, xt, stt; buf=st.jump_g
+                )
                         cons_valid = true
                         pred = -α * dφbar
                         β = opts.filter_beta
@@ -3332,7 +3345,9 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                         )
                         soc_trigger = isfinite(φbt) && θt >= θ_cur
                     else
-                        eval_slacked_cons!(cE_trial, cI_trial, m, xt)
+                        eval_slacked_cons!(
+                            cE_trial, cI_trial, m, xt; buf=st.jump_g
+                        )
                         h_trial = max(
                             isempty(cE_trial) ? 0.0 : maximum(abs, cE_trial),
                             isempty(cI_trial) ? 0.0 :
@@ -3462,7 +3477,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                 if restored_ok
                     cE_r = zeros(mE)
                     cI_r = zeros(mI)
-                    eval_slacked_cons!(cE_r, cI_r, m, st.x)
+                    eval_slacked_cons!(cE_r, cI_r, m, st.x; buf=st.jump_g)
                     st.s .= if is_filter
                         [
                             max(
@@ -3483,7 +3498,7 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                     if is_filter
                         empty!(slacked_filter)
                         θr = _slacked_filter_theta!(
-                            _theta0_work, _thetaI_work, m, st.x, st.s
+                            _theta0_work, _thetaI_work, m, st.x, st.s; buf=st.jump_g
                         )
                         filter_mu = st.mu
                         initial_theta = θr
