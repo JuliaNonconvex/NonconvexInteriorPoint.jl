@@ -341,23 +341,50 @@ function _filter_backtrack!(
     m::IPMModel, st::IPMState, opts::IPMOptions, xt, dx; use_dense_j::Bool=false
 )
     γ = opts.filter_gamma
+    β = opts.filter_beta
+    θ_cur = _filter_theta(m, st.x)
+    φ_cur = barrier_objective(m, st.x, st.mu, opts)
+    dφbar = dot(st.gf, dx)
+    theta_min = opts.filter_small_infeasibility_factor * max(1.0, θ_cur)
     α = _bound_step(st.x, dx, m, opts)
     while α > 1e-14
         xt .= st.x .+ α .* dx
         φt = barrier_objective(m, xt, st.mu, opts)
         if isfinite(φt)
             θt = _filter_theta(m, xt)
-            if _filter_acceptable(st.filter, θt, φt, γ)
-                # f-type if the exact-penalty Armijo also holds; otherwise a
-                # θ-type step that augments the filter with the margin pair
-                ν = max(1.0, maximum(abs, st.lamE; init=0.0) + 10.0)
-                φ0 = penalty_merit(m, st, st.x, opts; ν=ν)
-                JEdx_f = _jeq_prod(m, st, dx, :direct; use_dense_j=use_dense_j)
-                dφ = _penalty_directional_derivative(st.gf, dx, st.cE, JEdx_f, ν)
-                if !(φt + ν * θt <= φ0 + 1e-4 * α * dφ)
-                    push!(st.filter, ((1 - γ) * θt, φt - γ * θt))
+            pred = -α * dφbar
+            switching = pred > 0.0 &&
+                α * ((-dφbar)^opts.switching_merit_exponent) >
+                opts.switching_delta *
+                max(θ_cur, 0.0)^opts.switching_infeasibility_exponent
+            if θt < β * st.theta_upper
+                if switching && θ_cur <= theta_min
+                    actual = φ_cur - φt
+                    if actual >= opts.filter_armijo_fraction * max(0.0, pred)
+                        return α
+                    end
+                else
+                    merit_ok = true
+                    if isfinite(φ_cur) && φt > φ_cur
+                        mag = abs(φ_cur) > 10.0 ? log10(abs(φ_cur)) : 1.0
+                        if opts.filter_merit_max_increase + mag <
+                            log10(φt - φ_cur)
+                            merit_ok = false
+                        end
+                    end
+                    θ_ok = θt <= β * θ_cur + 10 * eps() * abs(θ_cur)
+                    φ_ok = isfinite(φ_cur) &&
+                        φt <= φ_cur - γ * θ_cur + 10 * eps() * abs(φ_cur)
+                    if merit_ok && θ_cur > 0.0 && (θ_ok || φ_ok) &&
+                        _slacked_filter_acceptable(st.filter, θt, φt, β, γ)
+                        dropped = _slacked_filter_add!(
+                            st.filter, θ_cur, φ_cur, β, γ, opts.filter_capacity,
+                        )
+                        isfinite(dropped) &&
+                            (st.theta_upper = min(st.theta_upper, dropped))
+                        return α
+                    end
                 end
-                return α
             end
         end
         α *= 0.5
@@ -420,8 +447,11 @@ function _filter_backtrack!(
         acceptedr || return 0.0
         θr = _filter_theta(m, st.x)
         φr = barrier_objective(m, st.x, st.mu, opts)
-        if isfinite(φr) && _filter_acceptable(st.filter, θr, φr, γ)
-            push!(st.filter, ((1 - γ) * θr, φr - γ * θr))
+        if isfinite(φr) &&
+            _slacked_filter_acceptable(st.filter, θr, φr, β, γ)
+            _slacked_filter_add!(
+                st.filter, θr, φr, β, γ, opts.filter_capacity
+            )
             return -1.0
         end
     end
@@ -572,6 +602,21 @@ function _newton_barrier_step!(
             end
         end
         α *= 0.5
+    end
+    if !accepted && opts.line_search !== :filter
+        # Merit line search failed: try the Wächter–Biegler filter before
+        # declaring restoration failure. The filter avoids the extreme
+        # curvature of the exact-penalty term when equality multipliers are
+        # very large, and its own restoration phase can move the iterate back
+        # into a productive basin.
+        αf = _filter_backtrack!(m, st, opts, xt, dx; use_dense_j=dense_j)
+        if αf == -1.0
+            accepted = true
+            α = 0.0
+        elseif αf > 1e-14
+            accepted = true
+            α = αf
+        end
     end
     accepted || return (:fail, dual_inf, primal_inf)
     st.x .= st.x .+ α .* dx
@@ -1251,13 +1296,14 @@ function _ipm_solve!(m::IPMModel, opts::IPMOptions; x0::Vector{Float64}=m.x0)
     end
     st = IPMState(m, x, opts.mu_init)
     _lsq_equality_multipliers!(st, m, opts)
-    if opts.line_search === :filter
-        # the filter ceiling is set by the initial violation: the first step
-        # may not increase θ beyond ~θ(x0), so the barrier path cannot run
-        # into gross infeasibility on the first Newton corrections
-        θ0 = _filter_theta(m, x)
-        st.filter[1] = (max(θ0 * (1 + 100 * opts.filter_gamma) + 1e-8, 1e-8), -Inf)
-    end
+    # Wächter–Biegler filter state (also used as a fallback when the merit
+    # line search fails): empty history and an infeasibility ceiling
+    # (IPOPT/slacked convention), raised if the initial violation is larger.
+    θ0 = _filter_theta(m, x)
+    st.theta_upper = max(
+        opts.filter_upper_bound, opts.filter_upper_bound_factor * θ0
+    )
+    empty!(st.filter)
     xt = similar(x)
     nstall = 0
     fhist = fill(Inf, 5)

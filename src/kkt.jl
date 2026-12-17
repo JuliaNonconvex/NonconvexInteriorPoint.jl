@@ -40,6 +40,7 @@ mutable struct IPMState
     sol::Vector{Float64}
     dense_work::Any
     merit_g::Vector{Float64}
+    theta_upper::Float64
 end
 
 function IPMState(m::IPMModel, x::Vector{Float64}, mu::Float64)
@@ -69,6 +70,7 @@ function IPMState(m::IPMModel, x::Vector{Float64}, mu::Float64)
         nothing,
         m.jump === nothing ? Float64[] :
             zeros(Float64, m.jump.nineq + m.jump.neq),
+        1.0e4,
     )
     return st
 end
