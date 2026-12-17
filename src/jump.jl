@@ -1076,7 +1076,7 @@ mutable struct _StageSparseWorkspace
     linAineq_rank_pos::Vector{Int}
 end
 
-function _StageSparseWorkspace(m::IPMModel; slacked::Bool=false)
+function _StageSparseWorkspace(m::IPMModel)
     jm = m.jump
     n = m.n
     nr = jm.nineq + jm.neq
@@ -1096,12 +1096,10 @@ function _StageSparseWorkspace(m::IPMModel; slacked::Bool=false)
     # the pair count is huge, leave the cache disabled and let the caller
     # use the allocating sparse-assembly path.
     Jtpat = SparseMatrixCSC(Jpat')
-    srows = slacked ? ineq_barrier_rows(m) : nothing
     AtA = m.linAeq === nothing ? nothing : SparseMatrixCSC(m.linAeq')
     AtI = m.linAineq === nothing ? nothing : SparseMatrixCSC(m.linAineq')
     total_pairs = 0
     @inbounds for r in 1:nr
-        slacked && r <= jm.nineq && !srows[r] && continue
         d = length(nzrange(Jtpat, r))
         total_pairs += d * d
     end
@@ -1133,7 +1131,6 @@ function _StageSparseWorkspace(m::IPMModel; slacked::Bool=false)
         a == b || (push!(HI, b); push!(HJ, a))
     end
     @inbounds for r in 1:nr
-        slacked && r <= jm.nineq && !srows[r] && continue
         rng = nzrange(Jtpat, r)
         for ia in rng
             a = Jtpat.rowval[ia]
@@ -1180,7 +1177,6 @@ function _StageSparseWorkspace(m::IPMModel; slacked::Bool=false)
     # ordered-pair positions in the cached Hessian pattern.
     counts = zeros(Int, nr)
     @inbounds for r in 1:nr
-        slacked && r <= jm.nineq && !srows[r] && continue
         counts[r] = length(nzrange(Jtpat, r))
     end
     row_off = zeros(Int, nr + 1)
@@ -1192,7 +1188,6 @@ function _StageSparseWorkspace(m::IPMModel; slacked::Bool=false)
     @inbounds for col in 1:n
         for p in nzrange(Jpat, col)
             r = Jpat.rowval[p]
-            counts[r] == 0 && continue
             fillpos[r] += 1
             row_jidx[fillpos[r]] = p
         end
@@ -1204,7 +1199,6 @@ function _StageSparseWorkspace(m::IPMModel; slacked::Bool=false)
     rank_pos = zeros(Int, rank_off[end])
     idx = 0
     @inbounds for r in 1:nr
-        slacked && r <= jm.nineq && !srows[r] && continue
         rng = nzrange(Jtpat, r)
         for ia in rng
             a = Jtpat.rowval[ia]
@@ -1278,7 +1272,7 @@ end
 function _jump_stage_gradient_hessian_sparse!(
     g::AbstractVector, m::IPMModel, x::AbstractVector, w::Float64;
     ε::Float64=1e-2, x_ref::Union{Nothing,AbstractVector}=nothing,
-    prox::Float64=0.0, work=nothing, slacked::Bool=false,
+    prox::Float64=0.0, work=nothing,
 )
     jm = m.jump
     n = m.n
@@ -1286,7 +1280,7 @@ function _jump_stage_gradient_hessian_sparse!(
     ws = if work isa _StageSparseWorkspace && work.n == n
         work
     else
-        _StageSparseWorkspace(m; slacked=slacked)
+        _StageSparseWorkspace(m)
     end
     gvals = ws.gvals
     a = ws.a
@@ -1297,9 +1291,7 @@ function _jump_stage_gradient_hessian_sparse!(
     fill!(a, 0.0)
     fill!(mu_w, 0.0)
     fill!(active, false)
-    rowsbar = slacked ? ineq_barrier_rows(m) : nothing
     @inbounds for i in 1:nineq
-        slacked && !rowsbar[i] && continue
         if gvals[i] + ε > 0
             a[i] = gvals[i] + ε
             mu_w[i] = a[i]
@@ -1336,10 +1328,9 @@ function _jump_stage_gradient_hessian_sparse!(
         end
         if m.linAineq !== nothing
             v = m.linAineq * x .- m.linbineq
-            linmask = i -> !(slacked && !m.lin_ineq_barrier[i])
-            wlin = [linmask(i) ? max(v[i] + ε, 0.0) : 0.0 for i in eachindex(v)]
+            wlin = max.(v .+ ε, 0.0)
             mul!(g, m.linAineq', wlin, 1.0, 1.0)
-            rows_act = [i for i in eachindex(v) if linmask(i) && v[i] + ε > 0]
+            rows_act = [i for i in eachindex(v) if v[i] + ε > 0]
             if !isempty(rows_act)
                 Aact = m.linAineq[rows_act, :]
                 H0 = H0 + Aact' * Aact
@@ -1394,13 +1385,13 @@ function _jump_stage_gradient_hessian_sparse!(
         end
         if m.linAineq !== nothing
             v = m.linAineq * x .- m.linbineq
-            wlin = [(!(slacked && !m.lin_ineq_barrier[i])) ? max(v[i] + ε, 0.0) : 0.0 for i in eachindex(v)]
+            wlin = max.(v .+ ε, 0.0)
             mul!(g, m.linAineq', wlin, 1.0, 1.0)
             AtI = ws.linAineq_Ct::SparseMatrixCSC{Float64,Int}
             roff_i = ws.linAineq_rank_off
             rpos_i = ws.linAineq_rank_pos
             @inbounds for rr in 1:size(AtI, 2)
-                (v[rr] + ε > 0) && !(slacked && !m.lin_ineq_barrier[rr]) || continue
+                v[rr] + ε > 0 || continue
                 rng = nzrange(AtI, rr)
                 p = roff_i[rr]
                 for ia in rng
@@ -1428,8 +1419,8 @@ function _jump_stage_gradient_hessian_sparse!(
         _objective_gradient(m, x, gobj)
         g .+= w .* gobj
     end
-    if _has_native_violation_part(m; slacked=slacked)
-        ncl = z -> _native_violation_part(m, z; ε=ε, slacked=slacked)
+    if _has_native_violation_part(m)
+        ncl = z -> _native_violation_part(m, z; ε=ε)
         try
             H = H + sparse(value_hessian(ncl, x))
         catch
