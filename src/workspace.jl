@@ -856,7 +856,7 @@ function _ipm_solve_inner!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         opts.verbose && println("feasibility stage: restoring feasibility")
         _feasibility_stage!(m, x, opts; deadline=t0 + opts.max_time)
     end
-    mu = opts.mu_init
+    mu = opts.primal_mu_init
     st = IPMState(m, x, mu)
     mu_ref = Ref(st.mu)
     sub = _barrier_submodel(m, opts, mu_ref)
@@ -1369,7 +1369,7 @@ function _ipm_solve!(
         opts.verbose && println("feasibility stage: restoring feasibility")
         _feasibility_stage!(m, x, opts; deadline=t0 + max_time_budget)
     end
-    st = IPMState(m, x, opts.mu_init)
+    st = IPMState(m, x, opts.primal_mu_init)
     _lsq_equality_multipliers!(st, m, opts)
     # Wächter–Biegler filter state (also used as a fallback when the merit
     # line search fails): empty history and an infeasibility ceiling

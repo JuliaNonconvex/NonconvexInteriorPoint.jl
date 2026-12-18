@@ -10,7 +10,9 @@ r = optimize(m, IPMAlg(), x0; options = IPMOptions(tol = 1e-10, verbose = true))
 ## Convergence and barrier schedule
 
 - `tol = 1e-8`: primal and (scaled) dual feasibility tolerance.
-- `mu_init = 0.1`: initial barrier parameter `μ`.
+- `mu_init = 0.1`: initial barrier parameter `μ` (slacked path).
+- `primal_mu_init = 0.75`: initial barrier parameter `μ` for the
+  primal-barrier (`slacks = false`) path.
 - `mu_min = 1e-11`: terminal barrier parameter.
 - `mu_linear_decrease_factor = 0.2`: linear `μ` decrease factor.
 - `mu_superlinear_decrease_power = 1.5`: superlinear `μ` decrease power.

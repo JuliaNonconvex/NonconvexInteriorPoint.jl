@@ -86,7 +86,9 @@ Options for [`IPMAlg`](@ref), constructed with keyword arguments
 ## Keywords
 
 - `tol::Real = 1e-8`: primal and (scaled) dual feasibility tolerance.
-- `mu_init::Real = 0.1`: initial barrier parameter.
+- `mu_init::Real = 0.1`: initial barrier parameter (slacked path).
+- `primal_mu_init::Real = 0.75`: initial barrier parameter for the
+  primal-barrier (`slacks = false`) path.
 - `mu_min::Real = 1e-11`: terminal barrier parameter.
 - `mu_linear_decrease_factor::Real = 0.2`: linear `μ` decrease factor.
 - `mu_superlinear_decrease_power::Real = 1.5`: superlinear `μ` decrease power.
@@ -210,6 +212,7 @@ Options for [`IPMAlg`](@ref), constructed with keyword arguments
 struct IPMOptions
     tol::Float64
     mu_init::Float64
+    primal_mu_init::Float64
     mu_min::Float64
     mu_linear_decrease_factor::Float64
     mu_superlinear_decrease_power::Float64
@@ -280,6 +283,7 @@ end
 function IPMOptions(;
     tol::Real=1e-8,
     mu_init::Real=0.1,
+    primal_mu_init::Real=0.75,
     mu_min::Real=1e-11,
     mu_linear_decrease_factor::Real=0.2,
     mu_superlinear_decrease_power::Real=1.5,
@@ -357,6 +361,7 @@ function IPMOptions(;
     return IPMOptions(
         Float64(tol),
         Float64(mu_init),
+        Float64(primal_mu_init),
         Float64(mu_min),
         Float64(mu_linear_decrease_factor),
         Float64(mu_superlinear_decrease_power),

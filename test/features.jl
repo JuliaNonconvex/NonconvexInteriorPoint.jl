@@ -49,6 +49,8 @@ end
     o = IPMOptions()
     @test o.linear_solver == :auto
     @test o.mu_init == 0.1
+    @test o.primal_mu_init == 0.75
+    @test IPMOptions(primal_mu_init=0.5).primal_mu_init == 0.5
     @test o.mu_min == 1e-11
     @test o.tau == 0.995
 
