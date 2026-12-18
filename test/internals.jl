@@ -312,6 +312,12 @@
     @test isfinite(N.barrier_objective_ext(ipm, [0.4, 0.4], 0.1, IPMOptions()))
     @test isfinite(N.barrier_objective_ext(ipm, [0.5, 0.5], 0.1, IPMOptions()))
     @test isfinite(N.barrier_objective_ext(ipm, [2.0, 2.0], 0.1, IPMOptions()))
+    # inner-optimizer results expose status differently across solvers
+    @test N._inner_result_status((status=:diverged,)) === :diverged
+    @test N._inner_result_status((maxiter_reached=true,)) === :max_iter
+    @test N._inner_result_status((maxiter_reached=false,)) === :converged
+    @test N._inner_result_status((result=(status=:infeasible,),)) === :infeasible
+    @test N._inner_result_status((minimum=0.0,)) === :unknown
     # the penalty closure (wraps penalty_merit)
     st = N.IPMState(ipm, [0.4, 0.4], 0.1)
     @test N._penalty_closure(ipm, st, IPMOptions())([0.4, 0.4]) isa Real

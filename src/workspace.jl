@@ -841,7 +841,30 @@ const _INNER_FAILED_STATUSES = (
     :Not_Enough_Degrees_Of_Freedom,
     :Infeasible_Interior_Point,
     :Unrecoverable_Exception,
+    "Diverging_Iterates",
+    "Infeasible_Problem_Detected",
+    "Invalid_Number_Detected",
+    "Search_Direction_Becomes_Too_Small",
+    "Not_Enough_Degrees_Of_Freedom",
+    "Infeasible_Interior_Point",
+    "Unrecoverable_Exception",
 )
+
+# Extract a status code from results returned by different NonconvexCore
+# optimizers. GenericResult (e.g. MMA) exposes `maxiter_reached` and
+# `convstate`, PercivalResult wraps its native stats in `result`, while Ipopt
+# and Uno expose `status` directly.
+function _inner_result_status(r)
+    if hasproperty(r, :status)
+        return getproperty(r, :status)
+    elseif hasproperty(r, :maxiter_reached)
+        return getproperty(r, :maxiter_reached) ? :max_iter : :converged
+    elseif hasproperty(r, :result) &&
+        hasproperty(getproperty(r, :result), :status)
+        return getproperty(getproperty(r, :result), :status)
+    end
+    return :unknown
+end
 
 function _ipm_solve_inner!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     _reset_function_scaling!(m)
@@ -894,7 +917,7 @@ function _ipm_solve_inner!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
         # success when the returned point is primal-feasible.
         if st.mu <= opts.mu_min &&
             st.mu <= 1e-9 &&
-            !(r.status in _INNER_FAILED_STATUSES) &&
+            !(_inner_result_status(r) in _INNER_FAILED_STATUSES) &&
             isfinite(r.minimum)
             primal_inf = max(
                 isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
