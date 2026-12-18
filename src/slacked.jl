@@ -3512,17 +3512,12 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                         viol_new < old_viol
                 end
                 if restored_ok
+                    _push_slacked_to_interior!(m, st.x)
                     cE_r = zeros(mE)
                     cI_r = zeros(mI)
                     eval_slacked_cons!(cE_r, cI_r, m, st.x; buf=st.jump_g)
                     st.s .= if is_filter
-                        [
-                            max(
-                                -cI_r[i] / (isempty(m.con_scale) ? 1.0 :
-                                    m.con_scale[mE + i]),
-                                1e-2,
-                            ) for i in 1:mI
-                        ]
+                        [max(-cI_r[i], 1e-2) for i in 1:mI]
                     else
                         [max(-cI_r[i] + 1.0, 1.0) for i in 1:mI]
                     end
