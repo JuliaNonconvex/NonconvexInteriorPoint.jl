@@ -2464,6 +2464,11 @@ const _K_SIGMA = 1e10
 # Validated on all PGLib Rosetta OPF cases (case5..case2869): same optima,
 # fewer total barrier/stage evaluations than the previous 50-iteration cap.
 const _SLACKED_STAGE_MAX_ITER = 20
+# Direct barrier solves from mildly infeasible starts faster than paying for
+# the pre-barrier feasibility stage; the stage is kept for larger violations
+# (e.g. heavy equality-infeasible starts) where it substantially reduces the
+# barrier work.
+const _SLACKED_STAGE_VIOLATION_THRESHOLD = 5.0
 
 function _lsq_multipliers!(st::SlackedState, m::IPMModel, opts::IPMOptions)
     n, mE, mI = st.n, st.mE, st.mI
@@ -2938,7 +2943,8 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
     # feasibility stage for infeasible starts (the slacks absorb the
     # inequality violations by construction, but the bounds and equalities
     # still benefit from a pre-barrier feasibility push)
-    if !_strictly_feasible_zone(m, x)
+    if !_strictly_feasible_zone(m, x) &&
+        _raw_violation_max(m, x) > _SLACKED_STAGE_VIOLATION_THRESHOLD
         opts.verbose && println("feasibility stage: restoring feasibility")
         _feasibility_stage!(
             m, x, opts; slacked=true,
