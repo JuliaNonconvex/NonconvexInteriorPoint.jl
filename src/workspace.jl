@@ -793,7 +793,13 @@ function _outer_update!(
         primal_inf <= 100 * opts.tol ||
         (stagnant && primal_inf <= 1e-3)
         if E_mu <= opts.theta_mu * st.mu
-            st.mu = max(opts.mu_min, st.mu^opts.mu_superlinear_decrease_power)
+            mu_next = st.mu^opts.mu_superlinear_decrease_power
+            # a barrier parameter >= 1 would not decrease under the
+            # superlinear power update; fall back to the linear factor so
+            # the barrier schedule still reaches mu_min
+            mu_next < st.mu ||
+                (mu_next = opts.mu_linear_decrease_factor * st.mu)
+            st.mu = max(opts.mu_min, mu_next)
         else
             st.mu = max(opts.mu_min, opts.mu_linear_decrease_factor * st.mu)
         end
