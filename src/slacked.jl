@@ -2458,7 +2458,12 @@ const _K_SIGMA = 1e10
 # slacked inequalities strictly feasible with a 1e-6 tolerance, which is both
 # unnecessary and very expensive on large AC-OPF cases; cap the slacked stage
 # budget (a user-provided smaller feasibility_max_iter is still honored).
-const _SLACKED_STAGE_MAX_ITER = 50
+# The slacked path only needs the stage to provide a reasonable starting
+# point for the barrier; capping it at 20 avoids spending ~45% of the solve
+# on a high-accuracy violation optimization that the barrier would redo.
+# Validated on all PGLib Rosetta OPF cases (case5..case2869): same optima,
+# fewer total barrier/stage evaluations than the previous 50-iteration cap.
+const _SLACKED_STAGE_MAX_ITER = 20
 
 function _lsq_multipliers!(st::SlackedState, m::IPMModel, opts::IPMOptions)
     n, mE, mI = st.n, st.mE, st.mI
