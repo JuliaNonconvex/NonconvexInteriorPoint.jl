@@ -128,16 +128,18 @@ function _jump_barrier_gradient_cached!(
     w = cache.grad_w
     fill!(w, 0.0)
     if nineq > 0
-        if strict
-            @inbounds for i in 1:min(nineq, length(rowsbar))
-                rowsbar[i] || continue
-                s = -gvals[i]
-                s > 0.0 || continue
+        # The extended barrier's linear regime is per-row: constraints
+        # farther than ε inside keep their logarithmic derivative, matching
+        # _jump_barrier_weights! and the Hessian.
+        @inbounds for i in 1:min(nineq, length(rowsbar))
+            rowsbar[i] || continue
+            s = -gvals[i]
+            if strict
+                s > 0.0 && (w[i] = -_scalar_barrier_deriv(s, mu, sel.ineq_type))
+            elseif s > ε
                 w[i] = -_scalar_barrier_deriv(s, mu, sel.ineq_type)
-            end
-        else
-            @inbounds for i in 1:min(nineq, length(rowsbar))
-                rowsbar[i] && (w[i] = mu / ε)
+            else
+                w[i] = mu / ε
             end
         end
         Jt = cache.Jtmat::SparseMatrixCSC{Float64,Int}
@@ -148,11 +150,13 @@ function _jump_barrier_gradient_cached!(
             m.fixed_bounds[i] && continue
             if isfinite(m.xl[i])
                 d = x[i] - m.xl[i]
-                g[i] += strict ? _scalar_barrier_deriv(d, mu, sel.box_type) : -mu / ε
+                g[i] += (strict || d > ε) ? _scalar_barrier_deriv(d, mu, sel.box_type) :
+                    -mu / ε
             end
             if isfinite(m.xu[i])
                 d = m.xu[i] - x[i]
-                g[i] -= strict ? _scalar_barrier_deriv(d, mu, sel.box_type) : -mu / ε
+                g[i] -= (strict || d > ε) ? _scalar_barrier_deriv(d, mu, sel.box_type) :
+                    -mu / ε
             end
         end
     end
@@ -249,7 +253,13 @@ function _jump_barrier_gradient!(
         w = zeros(nineq + neq)
         for i in jump_barrier_rows
             s = -gvals[i]
-            w[i] = strict ? -_scalar_barrier_deriv(s, mu, sel.ineq_type) : mu / ε
+            if strict
+                s > 0.0 && (w[i] = -_scalar_barrier_deriv(s, mu, sel.ineq_type))
+            elseif s > ε
+                w[i] = -_scalar_barrier_deriv(s, mu, sel.ineq_type)
+            else
+                w[i] = mu / ε
+            end
         end
         if any(!iszero, w)
             J = NonconvexCore.jump_jacobian(jm, x)
@@ -260,13 +270,11 @@ function _jump_barrier_gradient!(
     for (k, c) in enumerate(m.nlineqs)
         (nji > 0 ? k > 1 : true) && m.nlineq_barrier[k] || continue
         v = _vec(c(x))
-        wn = (
-            if strict
-                -_scalar_barrier_deriv.(-v, mu, sel.ineq_type)
-            else
-                fill(mu / ε, length(v))
-            end
-        )
+        wn = if strict
+            -_scalar_barrier_deriv.(-v, mu, sel.ineq_type)
+        else
+            map(vi -> -vi > ε ? -_scalar_barrier_deriv(-vi, mu, sel.ineq_type) : mu / ε, v)
+        end
         jtprod!(g, c, x, wn)
     end
     if m.linAineq !== nothing && any(m.lin_ineq_barrier)
@@ -275,7 +283,7 @@ function _jump_barrier_gradient!(
         wn = if strict
             -_scalar_barrier_deriv.(-v, mu, sel.ineq_type)
         else
-            fill(mu / ε, length(v))
+            map(vi -> -vi > ε ? -_scalar_barrier_deriv(-vi, mu, sel.ineq_type) : mu / ε, v)
         end
         mul!(g, m.linAineq[mask, :]', wn[mask], 1.0, 1.0)
     end
@@ -284,11 +292,13 @@ function _jump_barrier_gradient!(
             m.fixed_bounds[i] && continue
             if isfinite(m.xl[i])
                 d = x[i] - m.xl[i]
-                g[i] += strict ? _scalar_barrier_deriv(d, mu, sel.box_type) : -mu / ε
+                g[i] += (strict || d > ε) ? _scalar_barrier_deriv(d, mu, sel.box_type) :
+                    -mu / ε
             end
             if isfinite(m.xu[i])
                 d = m.xu[i] - x[i]
-                g[i] -= strict ? _scalar_barrier_deriv(d, mu, sel.box_type) : -mu / ε
+                g[i] -= (strict || d > ε) ? _scalar_barrier_deriv(d, mu, sel.box_type) :
+                    -mu / ε
             end
         end
     end

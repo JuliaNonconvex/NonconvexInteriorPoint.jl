@@ -407,7 +407,8 @@ end
 # "restoration accepted, no Newton step"; return 0.0 on failure.
 
 function _filter_backtrack!(
-    m::IPMModel, st::IPMState, opts::IPMOptions, xt, dx; use_dense_j::Bool=false
+    m::IPMModel, st::IPMState, opts::IPMOptions, xt, dx;
+    use_dense_j::Bool=false, deadline::Float64=Inf,
 )
     γ = opts.filter_gamma
     β = opts.filter_beta
@@ -471,77 +472,32 @@ function _filter_backtrack!(
         end
         α *= 0.5
     end
-    # restoration: minimize the violation measure from the current point
-    for _ in 1:opts.feasibility_max_iter
-        g = zeros(m.n)
-        if m.jump !== nothing
-            _jump_violation_gradient!(g, m, st.x)
-        else
-            _, gr = value_gradient(z -> _filter_theta(m, z), st.x)
-            gr === nothing && return 0.0
-            copyto!(g, gr)
-        end
-        solved = false
-        δ = 1e-10
-        if m.jump !== nothing && m.n <= 512
-            Hd = _jump_violation_hessian!(Matrix{Float64}(undef, m.n, m.n), m, st.x)
-            for _ in 1:7
-                okd = try
-                    F = cholesky!(Symmetric(Hd) + δ * I)
-                    ldiv!(xt, F, .-g)
-                    true
-                catch
-                    false
-                end
-                if okd
-                    solved = true
-                    break
-                end
-                δ *= 100.0
-            end
-        end
-        if !solved
-            op = ViolationHessianOp(
-                m.jump === nothing ? (z -> _filter_theta(m, z)) : m, st.x, δ, m.n
-            )
-            sol, stats = Krylov.minres(
-                op, .-g; rtol=1e-8, atol=1e-12, itmax=max(4 * m.n, 200), verbose=0
-            )
-            if stats.solved
-                copyto!(xt, sol)
-                solved = true
-            end
-        end
-        solved || return 0.0
-        θ0 = _filter_theta(m, st.x)
-        dθ = dot(g, xt)
-        αr = 1.0
-        acceptedr = false
-        while αr > 1e-14
-            xr = st.x .+ αr .* xt
-            if _filter_theta(m, xr) <= θ0 + 1e-4 * αr * dθ
-                st.x .= xr
-                acceptedr = true
-                break
-            end
-            αr *= 0.5
-        end
-        acceptedr || return 0.0
-        θr = _filter_theta(m, st.x)
-        φr = barrier_objective(m, st.x, st.mu, opts)
-        if isfinite(φr) &&
-            _slacked_filter_acceptable(st.filter, θr, φr, β, γ)
-            _slacked_filter_add!(
-                st.filter, θr, φr, β, γ, opts.filter_capacity
-            )
-            return -1.0
-        end
+    # restoration: reuse the regularized-Newton feasibility stage (sparse
+    # Cholesky on the violation Hessian for evaluator-backed models) instead
+    # of a separate dense MINRES loop.
+    time() > deadline && return 0.0
+    _feasibility_stage!(
+        m, st.x, opts; max_iter=opts.feasibility_max_iter,
+        margin=opts.feasibility_margin,
+        stop_tol=max(10 * opts.tol, 1e-7),
+        deadline=deadline,
+    )
+    time() > deadline && return 0.0
+    θr = _filter_theta(m, st.x)
+    φr = barrier_objective(m, st.x, st.mu, opts)
+    if isfinite(φr) &&
+        _slacked_filter_acceptable(st.filter, θr, φr, β, γ)
+        _slacked_filter_add!(
+            st.filter, θr, φr, β, γ, opts.filter_capacity
+        )
+        return -1.0
     end
     return 0.0
 end
 
 function _newton_barrier_step!(
-    m::IPMModel, st::IPMState, opts::IPMOptions, mode::Symbol, xt::Vector{Float64}
+    m::IPMModel, st::IPMState, opts::IPMOptions, mode::Symbol, xt::Vector{Float64};
+    deadline::Float64=Inf,
 )
     # --- evaluate (reuse the accepted-point state from the previous step
     # when x and mu are unchanged) ---
@@ -663,7 +619,9 @@ function _newton_barrier_step!(
         end
     end
     if !accepted && opts.line_search === :filter
-        αf = _filter_backtrack!(m, st, opts, xt, dx; use_dense_j=dense_j)
+        αf = _filter_backtrack!(
+            m, st, opts, xt, dx; use_dense_j=dense_j, deadline=deadline
+        )
         if αf == -1.0
             accepted = true
             α = 0.0
@@ -710,7 +668,9 @@ function _newton_barrier_step!(
         # curvature of the exact-penalty term when equality multipliers are
         # very large, and its own restoration phase can move the iterate back
         # into a productive basin.
-        αf = _filter_backtrack!(m, st, opts, xt, dx; use_dense_j=dense_j)
+        αf = _filter_backtrack!(
+            m, st, opts, xt, dx; use_dense_j=dense_j, deadline=deadline
+        )
         if αf == -1.0
             accepted = true
             α = 0.0
@@ -1438,7 +1398,9 @@ function _ipm_solve!(
             if time() - t0 > max_time_budget
                 return _final_result(m, st, :time_limit, iter, opts)
             end
-            status, kkt_inf, primal_inf = _newton_barrier_step!(m, st, opts, mode, xt)
+            status, kkt_inf, primal_inf = _newton_barrier_step!(
+                m, st, opts, mode, xt; deadline=t0 + max_time_budget
+            )
             status === :ok || break
             kkt_inf <= opts.theta_mu * st.mu && break # barrier problem solved
             # stall detection on the objective progress: near the boundary
@@ -1454,7 +1416,11 @@ function _ipm_solve!(
                 break
             end
         end
-        status === :ok || return _final_result(m, st, :diverged, iter, opts)
+        if status !== :ok
+            return time() - t0 > max_time_budget ?
+                _final_result(m, st, :time_limit, iter, opts) :
+                _final_result(m, st, :diverged, iter, opts)
+        end
         # practical convergence when the inner Newton stalls
         if primal_inf <= opts.tol && kkt_inf <= max(100 * opts.tol, 1e-4) && st.mu <= 1e-9
             return _final_result(m, st, :converged, iter, opts)
