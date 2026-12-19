@@ -75,8 +75,7 @@ function IPMState(m::IPMModel, x::Vector{Float64}, mu::Float64)
         zeros(N),
         zeros(N),
         nothing,
-        m.jump === nothing ? Float64[] :
-            zeros(Float64, m.jump.nineq + m.jump.neq),
+        m.jump === nothing ? Float64[] : zeros(Float64, m.jump.nineq + m.jump.neq),
         1.0e4,
         false,
         NaN,
@@ -178,7 +177,10 @@ end
 # semantics to `_scalar_barrier_objective`, reading all constraint values
 # from the shared evaluator in one pass.
 function _jump_scalar_barrier_value(
-    m::IPMModel, x::AbstractVector, mu::Float64, opts::IPMOptions;
+    m::IPMModel,
+    x::AbstractVector,
+    mu::Float64,
+    opts::IPMOptions;
     gvals::Union{Nothing,AbstractVector}=nothing,
 )
     sel = opts.barrier
@@ -484,7 +486,8 @@ function barrier_gradient!(
 )
     if m.jump !== nothing
         cache = m.kkt_cache
-        if cache isa SparseKKTCache && cache.scratch_jm === m.jump &&
+        if cache isa SparseKKTCache &&
+            cache.scratch_jm === m.jump &&
             _can_fast_jump_merit(m, opts)
             return _jump_barrier_gradient_cached!(g, m, x, mu, opts, cache)
         end
@@ -582,7 +585,9 @@ end
 
 # Accumulate the equality-multiplier Lagrangian Hessian (JuMP and native
 # parts) into W.
-function _add_eq_lagrangian_hessian!(W::AbstractMatrix, m::IPMModel, x::AbstractVector, lamE::AbstractVector)
+function _add_eq_lagrangian_hessian!(
+    W::AbstractMatrix, m::IPMModel, x::AbstractVector, lamE::AbstractVector
+)
     if m.jump !== nothing && m.jump.neq > 0
         jm = m.jump
         w = zeros(jm.nineq + jm.neq)
@@ -603,13 +608,17 @@ function _add_eq_lagrangian_hessian!(W::AbstractMatrix, m::IPMModel, x::Abstract
 end
 
 # Dense Hessian of the equality-multiplier Lagrangian (JuMP and native parts).
-function _eq_lagrangian_hessian!(W::AbstractMatrix, m::IPMModel, x::AbstractVector, lamE::AbstractVector)
+function _eq_lagrangian_hessian!(
+    W::AbstractMatrix, m::IPMModel, x::AbstractVector, lamE::AbstractVector
+)
     fill!(W, 0.0)
     return _add_eq_lagrangian_hessian!(W, m, x, lamE)
 end
 
 # Matrix-free product of the equality-multiplier Lagrangian Hessian with dx.
-function _eq_lagrangian_hvp(m::IPMModel, x::AbstractVector, lamE::AbstractVector, dx::AbstractVector)
+function _eq_lagrangian_hvp(
+    m::IPMModel, x::AbstractVector, lamE::AbstractVector, dx::AbstractVector
+)
     y = zeros(length(x))
     if m.jump !== nothing && m.jump.neq > 0
         jm = m.jump
@@ -648,7 +657,13 @@ function _assemble_kkt_hessian_dense!(
         for (k, (c, set, mode)) in enumerate(m.setcons)
             Hh = similar(H)
             sd_barrier_hess_x!(
-                Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)), opts.barrier.sd_type, opts
+                Hh,
+                c,
+                set,
+                st.x,
+                Val(_eff_mode(mode, st.mu, opts)),
+                opts.barrier.sd_type,
+                opts,
             )
             H .+= st.mu .* Hh
         end
@@ -794,12 +809,12 @@ function _scaled_eigen_kkt_solve!(st, n::Int)
     work = st.dense_work
     if !(work isa NamedTuple) || work.N != N
         work = (
-            N = N,
-            s = Vector{Float64}(undef, N),
-            Ks = Matrix{Float64}(undef, N, N),
-            F = Matrix{Float64}(undef, N, N),
-            rhs = Vector{Float64}(undef, N),
-            res = Vector{Float64}(undef, N),
+            N=N,
+            s=Vector{Float64}(undef, N),
+            Ks=Matrix{Float64}(undef, N, N),
+            F=Matrix{Float64}(undef, N, N),
+            rhs=Vector{Float64}(undef, N),
+            res=Vector{Float64}(undef, N),
         )
         st.dense_work = work
     end
@@ -911,9 +926,7 @@ end
 
 function _fixed_sparse_pattern(I::Vector{Int}, J::Vector{Int}, rows::Int, cols::Int)
     if isempty(I)
-        return SparseMatrixCSC(
-            rows, cols, ones(Int, cols + 1), Int[], Float64[]
-        )
+        return SparseMatrixCSC(rows, cols, ones(Int, cols + 1), Int[], Float64[])
     end
     return sparse(I, J, ones(Float64, length(I)), rows, cols)
 end
@@ -1135,18 +1148,48 @@ function _sparse_kkt_cache(m::IPMModel, st::IPMState)
     # LDLFactorizations requires only the upper triangle of the symmetric
     # matrix (row <= col); storing both triangles double-counts off-diagonals
     iu = findall(k -> I[k] <= J[k], eachindex(I))
-    F = LDLFactorizations.ldl(
-        Symmetric(sparse(I[iu], J[iu], ones(length(iu)), N, N))
-    )
+    F = LDLFactorizations.ldl(Symmetric(sparse(I[iu], J[iu], ones(length(iu)), N, N)))
     cp = _sparse_colptr(I, J, N)
     return SparseKKTCache(
-        I, J, pos, F, zeros(length(I)), N, cp,
-        Int32[], Int32[], Int[], Int[], Int[], nothing, false,
-        nothing, Float64[], Float64[], Float64[], Float64[],
-        nothing, nothing, Float64[], Int[], Int[],
-        Float64[], Float64[], Float64[],
-        Float64[], false, Float64[],
-        Bool[], Int[], Int[], Int[], Int[], Int[], Int[], Int[], nothing,
+        I,
+        J,
+        pos,
+        F,
+        zeros(length(I)),
+        N,
+        cp,
+        Int32[],
+        Int32[],
+        Int[],
+        Int[],
+        Int[],
+        nothing,
+        false,
+        nothing,
+        Float64[],
+        Float64[],
+        Float64[],
+        Float64[],
+        nothing,
+        nothing,
+        Float64[],
+        Int[],
+        Int[],
+        Float64[],
+        Float64[],
+        Float64[],
+        Float64[],
+        false,
+        Float64[],
+        Bool[],
+        Int[],
+        Int[],
+        Int[],
+        Int[],
+        Int[],
+        Int[],
+        Int[],
+        nothing,
     )
 end
 
@@ -1176,8 +1219,15 @@ function _fill_kkt_sparse!(
     gvals = cache.gvals
     values_cached = cache.jac_valid && cache.jac_x == st.x
     _jump_barrier_weights!(
-        mu_w, r1_w, gvals, m, st.x, st.mu, opts;
-        skip_values=values_cached, rowsbar=cache.barrier_rows,
+        mu_w,
+        r1_w,
+        gvals,
+        m,
+        st.x,
+        st.mu,
+        opts;
+        skip_values=values_cached,
+        rowsbar=cache.barrier_rows,
     )
     # equality-constraint curvature: the equality row weights are lamE
     @inbounds for i in 1:min(jm.neq, length(st.lamE))
@@ -1449,16 +1499,24 @@ function _scaled_sparse_kkt_matrices(
     Ju = Int[]
     Vu = Float64[]
     add_sym! = (i::Int, j::Int, val::Float64) -> begin
-        val == 0.0 && return
+        val == 0.0 && return nothing
         val2 = val / (s[i] * s[j])
-        push!(If, i); push!(Jf, j); push!(Vf, val2)
+        push!(If, i)
+        push!(Jf, j)
+        push!(Vf, val2)
         if i != j
-            push!(If, j); push!(Jf, i); push!(Vf, val2)
+            push!(If, j)
+            push!(Jf, i)
+            push!(Vf, val2)
         end
         if i <= j
-            push!(Iu, i); push!(Ju, j); push!(Vu, val2)
+            push!(Iu, i)
+            push!(Ju, j)
+            push!(Vu, val2)
         else
-            push!(Iu, j); push!(Ju, i); push!(Vu, val2)
+            push!(Iu, j)
+            push!(Ju, i)
+            push!(Vu, val2)
         end
     end
     if H isa SparseMatrixCSC
@@ -1510,7 +1568,9 @@ function _scaled_sparse_kkt_matrices(
     return Kfull, Kupper
 end
 
-function solve_kkt_sparse_generic!(st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8)
+function solve_kkt_sparse_generic!(
+    st::IPMState, m::IPMModel, opts::IPMOptions; δc0::Float64=1e-8
+)
     n, mE = st.n, st.mE
     _ensure_ipm_jacobian!(st)
     assemble_jacobian!(st, m)
@@ -1536,7 +1596,8 @@ function solve_kkt_sparse_generic!(st::IPMState, m::IPMModel, opts::IPMOptions; 
             dmax = maximum(abs, D)
             npos = count(>(1e-12 * dmax), D)
             nneg = count(<(-1e-12 * dmax), D)
-            if npos == n && npos + nneg == size(Kupper, 1) &&
+            if npos == n &&
+                npos + nneg == size(Kupper, 1) &&
                 minimum(abs, D) > _SPARSE_PIVOT_RATIO * dmax
                 rhs_s = st.rhs ./ svec
                 sols = zeros(length(rhs_s))
@@ -1572,9 +1633,7 @@ end
 # from the fixed sparse KKT cache. The unslacked normal equations have no
 # explicit slack block; the equality diagonal carries the dual regularization
 # and the primal diagonal carries the inertia-controlling primal shift.
-function _get_uns_mumps_ws!(
-    cache::SparseKKTCache, n::Int, mE::Int, K::SparseMatrixCSC
-)
+function _get_uns_mumps_ws!(cache::SparseKKTCache, n::Int, mE::Int, K::SparseMatrixCSC)
     if cache.mumps_ws === nothing
         irn = Int32[]
         jcn = Int32[]
@@ -1628,15 +1687,15 @@ function _uns_mumps_solve_checked!(
     ok && all(isfinite, sol) || return false, Inf
     res = cache.mumps_res
     corr = cache.mumps_corr
-    rhs_norm = maximum(abs, st.rhs; init = 0.0)
+    rhs_norm = maximum(abs, st.rhs; init=0.0)
     ratio = function ()
         mul!(res, K, sol)
         @inbounds for i in eachindex(res)
             res[i] = st.rhs[i] - res[i]
         end
-        rn = maximum(abs, res; init = 0.0)
-        sn = maximum(abs, sol; init = 0.0)
-        (rhs_norm + sn == 0.0) ? rn : rn / (min(sn, 1e6 * rhs_norm) + rhs_norm)
+        rn = maximum(abs, res; init=0.0)
+        sn = maximum(abs, sol; init=0.0)
+        return (rhs_norm + sn == 0.0) ? rn : rn / (min(sn, 1e6 * rhs_norm) + rhs_norm)
     end
     rel = ratio()
     steps = 0
@@ -1662,8 +1721,7 @@ end
 # regularization, a small dual shift only when singular/missing-negative
 # inertia, and primal-shift escalation to recover the (n, mE) inertia.
 function _solve_kkt_sparse_mumps!(
-    st::IPMState, m::IPMModel, opts::IPMOptions, cache::SparseKKTCache,
-    δc0::Float64,
+    st::IPMState, m::IPMModel, opts::IPMOptions, cache::SparseKKTCache, δc0::Float64
 )
     n, mE = st.n, st.mE
     K = _fill_kkt_sparse!(cache, m, st, opts, 0.0, 0.0)
@@ -1696,10 +1754,18 @@ function _solve_kkt_sparse_mumps!(
                 if ok_sol || (isfinite(rel) && rel <= 1e-5 && piv_tried)
                     δw > 0.0 && (ws.prev_primal_reg = δw)
                     cache.mumps_valid = true
-                    opts.verbose && attempt > 1 && println(
-                        "  uns mumps KKT attempt=", attempt, " relres=", rel,
-                        " pw=", δw, " dc=", δc,
-                    )
+                    opts.verbose &&
+                        attempt > 1 &&
+                        println(
+                            "  uns mumps KKT attempt=",
+                            attempt,
+                            " relres=",
+                            rel,
+                            " pw=",
+                            δw,
+                            " dc=",
+                            δc,
+                        )
                     return true
                 end
                 if !piv_tried && pivtol < 1e-1 - eps(Float64)
@@ -1711,10 +1777,18 @@ function _solve_kkt_sparse_mumps!(
                 if isfinite(rel) && rel <= 1e-5
                     δw > 0.0 && (ws.prev_primal_reg = δw)
                     cache.mumps_valid = true
-                    opts.verbose && attempt > 1 && println(
-                        "  uns mumps KKT attempt=", attempt, " relres=", rel,
-                        " pw=", δw, " dc=", δc,
-                    )
+                    opts.verbose &&
+                        attempt > 1 &&
+                        println(
+                            "  uns mumps KKT attempt=",
+                            attempt,
+                            " relres=",
+                            rel,
+                            " pw=",
+                            δw,
+                            " dc=",
+                            δc,
+                        )
                     return true
                 end
                 singular = true
@@ -1738,8 +1812,7 @@ function _solve_kkt_sparse_mumps!(
         if missing_pos || !dual_added
             old_δw = δw
             if δw == 0.0
-                δw = previous_primal == 0.0 ? 1e-4 :
-                    max(1e-20, previous_primal / 3.0)
+                δw = previous_primal == 0.0 ? 1e-4 : max(1e-20, previous_primal / 3.0)
             elseif previous_primal == 0.0 || attempt > 8
                 δw *= 100.0
             else
@@ -2036,7 +2109,13 @@ function solve_kkt_krylov!(st::IPMState, m::IPMModel, opts::IPMOptions)
                 for (k, (c, set, mode)) in enumerate(m.setcons)
                     Hh = similar(H)
                     sd_barrier_hess_x!(
-                        Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)), opts.barrier.sd_type, opts
+                        Hh,
+                        c,
+                        set,
+                        st.x,
+                        Val(_eff_mode(mode, st.mu, opts)),
+                        opts.barrier.sd_type,
+                        opts,
                     )
                     H .+= st.mu .* Hh
                 end

@@ -356,8 +356,7 @@ function IPMOptions(;
     max_iter > 0 || throw(ArgumentError("max_iter must be positive"))
     slacked_default = slacks || !barrier.ineq || !isempty(barrier.labels)
     ls = line_search === nothing ? (slacked_default ? :filter : :merit) : line_search
-    ls in (:merit, :filter) ||
-        throw(ArgumentError("line_search must be :merit or :filter"))
+    ls in (:merit, :filter) || throw(ArgumentError("line_search must be :merit or :filter"))
     return IPMOptions(
         Float64(tol),
         Float64(mu_init),

@@ -34,7 +34,7 @@
     # block (matching slacks=true here, since every inequality is in it).
     using JuMP
     jm = JuMP.Model()
-    @variable(jm, -5.0 <= x[1:2] <= 5.0, start = 1.0)
+    @variable(jm, -5.0 <= x[1:2] <= 5.0, start=1.0)
     @NLobjective(jm, Min, x[1]^2 + x[2]^2)
     @NLconstraint(jm, x[1]^2 + x[2] - 1.0 <= 0)
     @NLconstraint(jm, x[1] * x[2] - 0.2 <= 0)
@@ -48,10 +48,13 @@
         nothing
     end
     if dm !== nothing
-        rj_hy = optimize(dm, IPMAlg(); options=IPMOptions(barrier=BarrierSelection(labels=:slackme)))
+        rj_hy = optimize(
+            dm, IPMAlg(); options=IPMOptions(barrier=BarrierSelection(labels=:slackme))
+        )
         rj_sl = optimize(dm, IPMAlg(); options=IPMOptions(slacks=true))
         @test rj_hy.status == :converged
         @test rj_sl.status == :converged
-        @test collect(values(rj_hy.minimizer)) ≈ collect(values(rj_sl.minimizer)) atol = 1e-4
+        @test collect(values(rj_hy.minimizer)) ≈ collect(values(rj_sl.minimizer)) atol =
+            1e-4
     end
 end
