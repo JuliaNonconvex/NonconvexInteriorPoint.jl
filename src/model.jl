@@ -307,19 +307,39 @@ function _convert_set_rec!(out, c, f, set)
 end
 
 # Jacobian-constancy probe: detect (numerically) linear constraints so their
-# Jacobians can be cached once. The perturbation is deterministic (no RNG:
-# the user's rng in IPMOptions is reserved for the trace estimators, whose
-# probe draws must not be disturbed by model construction).
+# Jacobians can be cached once. A value-only affine test runs first so that
+# large nonlinear vector constraints (e.g. element-wise stress constraints)
+# are rejected without ever materializing their full Jacobian. The
+# perturbation is deterministic (no RNG: the user's rng in IPMOptions is
+# reserved for the trace estimators, whose probe draws must not be disturbed
+# by model construction).
 function _probe_linear(c, x0)
-    v0, J0 = value_jacobian(c, x0)
-    Δ = 1e-3 .* sin.(1.0:length(x0))
-    v1, J1 = value_jacobian(c, x0 .+ Δ)
-    b = _vec(v0) .- J0 * x0
-    if isapprox(J0, J1; rtol=1e-6, atol=1e-8) &&
-        isapprox(_vec(v1), J0 * (x0 .+ Δ) .+ b; rtol=1e-6, atol=1e-8)
+    try
+        n = length(x0)
+        v0 = _vec(c(x0))
+        Δ1 = 1e-3 .* sin.(1.0:n)
+        v1p = _vec(c(x0 .+ Δ1))
+        v1m = _vec(c(x0 .- Δ1))
+        all(isfinite, v0) && all(isfinite, v1p) && all(isfinite, v1m) ||
+            return nothing
+        isapprox(v1p .+ v1m, 2 .* v0; rtol=1e-9, atol=1e-11) ||
+            return nothing
+        Δ2 = 1e-3 .* cos.(1.7 .* (1:n))
+        v2p = _vec(c(x0 .+ Δ2))
+        v2m = _vec(c(x0 .- Δ2))
+        all(isfinite, v2p) && all(isfinite, v2m) || return nothing
+        isapprox(v2p .+ v2m, 2 .* v0; rtol=1e-9, atol=1e-11) ||
+            return nothing
+        v12 = _vec(c(x0 .+ Δ1 .+ Δ2))
+        all(isfinite, v12) || return nothing
+        isapprox(v12, v1p .+ v2p .- v0; rtol=1e-9, atol=1e-11) ||
+            return nothing
+        _, J0 = value_jacobian(c, x0)
+        b = v0 .- J0 * x0
         return J0, b
+    catch
+        return nothing
     end
-    return nothing
 end
 
 # Compatibility accessor for the shared JuMP/MOI evaluator. Released
@@ -427,7 +447,7 @@ function build_ipm_model(m::AbstractModel, opts::IPMOptions)
             push!(lin_eq_parts, (A, _vec(c.rhs) .- b))
             continue
         end
-        if opts.linear_constraints && jump === nothing
+        if opts.linear_constraints && jump === nothing && getdim(c) == 1
             probed = _probe_linear(c, x0)
             if probed !== nothing
                 J0, b = probed
@@ -452,15 +472,15 @@ function build_ipm_model(m::AbstractModel, opts::IPMOptions)
         if f isa LinearFunction
             A, b = _linear_parts(f)
             push!(lin_ineq_parts, (A, _vec(c.rhs) .- b))
-            push!(lin_ineq_barrier_parts, in_bar)
+            append!(lin_ineq_barrier_parts, fill(in_bar, size(A, 1)))
             continue
         end
-        if opts.linear_constraints && jump === nothing
+        if opts.linear_constraints && jump === nothing && getdim(c) == 1
             probed = _probe_linear(c, x0)
             if probed !== nothing
                 J0, b = probed
                 push!(lin_ineq_parts, (J0, _vec(c.rhs) .- b))
-                push!(lin_ineq_barrier_parts, in_bar)
+                append!(lin_ineq_barrier_parts, fill(in_bar, size(J0, 1)))
                 continue
             end
         end
@@ -504,7 +524,7 @@ function build_ipm_model(m::AbstractModel, opts::IPMOptions)
                         push!(lin_eq_parts, (A, Vector(rhs)))
                     else
                         push!(lin_ineq_parts, (A, Vector(rhs)))
-                        push!(lin_ineq_barrier_parts, in_bar)
+                        append!(lin_ineq_barrier_parts, fill(in_bar, size(A, 1)))
                     end
                 end
                 continue

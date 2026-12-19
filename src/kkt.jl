@@ -288,8 +288,81 @@ end
 # operators, which add the set-barrier Hessian products through the
 # analytic oracle hooks instead of differentiating the (possibly
 # matrix-free or trace-estimated) set-barrier values.
-function _scalar_barrier_objective(
+# Analytic Hessian data for the linear inequalities that remain in the
+# barrier. Linear constraints are excluded from the AD-traced scalar barrier
+# Hessian because sparse linear algebra does not support the forward-over-
+# reverse dual path; their curvature is rank-one per active row.
+function _linear_ineq_barrier_weights(
     m::IPMModel, x::AbstractVector, mu::Float64, opts::IPMOptions
+)
+    (m.linAineq === nothing || !any(m.lin_ineq_barrier)) &&
+        return nothing, Float64[]
+    mask = m.lin_ineq_barrier
+    A = m.linAineq[mask, :]
+    v = A * x .- m.linbineq[mask]
+    ε = 1e-6
+    strict = m.strict[] || all(val -> val <= -ε, v)
+    type = opts.barrier.ineq_type
+    w = zeros(Float64, length(v))
+    @inbounds for i in eachindex(v)
+        t = -v[i]
+        if strict
+            t > 0.0 || continue
+            w[i] = if type === :log
+                mu / t^2
+            elseif type === :inv
+                2 * mu / t^3
+            else
+                3 * mu / t^4
+            end
+        elseif t > ε
+            w[i] = mu / t^2
+        end
+    end
+    return A, w
+end
+
+function _add_linear_ineq_barrier_hessian!(
+    H::AbstractMatrix, m::IPMModel, x::AbstractVector, mu::Float64, opts::IPMOptions
+)
+    A, w = _linear_ineq_barrier_weights(m, x, mu, opts)
+    A === nothing && return H
+    At = sparse(transpose(A))
+    @inbounds for i in eachindex(w)
+        wi = w[i]
+        wi == 0.0 && continue
+        p1 = At.colptr[i]
+        p2 = At.colptr[i + 1] - 1
+        for p in p1:p2
+            j = At.rowval[p]
+            aj = At.nzval[p]
+            waj = wi * aj
+            for q in p1:p2
+                H[j, At.rowval[q]] += waj * At.nzval[q]
+            end
+        end
+    end
+    return H
+end
+
+function _linear_ineq_barrier_hprod!(
+    y::AbstractVector, m::IPMModel, x::AbstractVector, dx::AbstractVector,
+    mu::Float64, opts::IPMOptions,
+)
+    A, w = _linear_ineq_barrier_weights(m, x, mu, opts)
+    A === nothing && return y
+    Ad = A * dx
+    tmp = zeros(Float64, length(w))
+    @inbounds for i in eachindex(w)
+        tmp[i] = w[i] * Ad[i]
+    end
+    mul!(y, A', tmp, 1.0, 1.0)
+    return y
+end
+
+function _scalar_barrier_objective(
+    m::IPMModel, x::AbstractVector, mu::Float64, opts::IPMOptions;
+    include_linear::Bool=true,
 )
     if m.jump !== nothing
         # the evaluator computes every constraint value in one pass
@@ -304,7 +377,7 @@ function _scalar_barrier_objective(
     # differentiable (no mutation inside the AD closure)
     ineq_vals = vcat(
         [_vec(c(x)) for (k, c) in enumerate(m.nlineqs) if m.nlineq_barrier[k]]...,
-        if (m.linAineq === nothing || !any(m.lin_ineq_barrier))
+        if !include_linear || m.linAineq === nothing || !any(m.lin_ineq_barrier)
             Float64[]
         else
             (v=m.linAineq * x .- m.linbineq; v[m.lin_ineq_barrier])
@@ -637,20 +710,43 @@ function _assemble_kkt_hessian_dense!(
     m.counter[] += 2 * (length(m.nleqs) + length(m.nlineqs) + length(m.setcons))
     if m.jump !== nothing
         _jump_barrier_hessian!(H, m, st.x, st.mu, opts)
+        for (k, (c, set, mode)) in enumerate(m.setcons)
+            Hh = similar(H)
+            fill!(Hh, 0.0)
+            ok = try
+                sd_barrier_hess_x!(
+                    Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
+                    opts.barrier.sd_type, opts,
+                )
+                true
+            catch
+                false
+            end
+            ok && (H .+= st.mu .* Hh)
+        end
     else
         fill!(H, 0.0)
         try
-            copyto!(H, value_hessian(_barrier_closure(m, st.mu, opts), st.x))
+            copyto!(H, value_hessian(
+                z -> _scalar_barrier_objective(m, z, st.mu, opts; include_linear=false),
+                st.x,
+            ))
         catch
         end
-    end
-    if m.jump !== nothing
+        _add_linear_ineq_barrier_hessian!(H, m, st.x, st.mu, opts)
         for (k, (c, set, mode)) in enumerate(m.setcons)
             Hh = similar(H)
-            sd_barrier_hess_x!(
-                Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)), opts.barrier.sd_type, opts
-            )
-            H .+= st.mu .* Hh
+            fill!(Hh, 0.0)
+            ok = try
+                sd_barrier_hess_x!(
+                    Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
+                    opts.barrier.sd_type, opts,
+                )
+                true
+            catch
+                false
+            end
+            ok && (H .+= st.mu .* Hh)
         end
     end
     _add_eq_lagrangian_hessian!(H, m, st.x, st.lamE)
@@ -1905,7 +2001,15 @@ function LinearAlgebra.mul!(y, op::KKTLinearOp, u)
     if m.jump !== nothing
         _jump_barrier_hessprod!(yx, m, st.x, dx, st.mu, op.opts; J=op.Jfull)
     else
-        hvp!(yx, z -> _scalar_barrier_objective(m, z, st.mu, op.opts), st.x, dx)
+        hvp!(
+            yx,
+            z -> _scalar_barrier_objective(
+                m, z, st.mu, op.opts; include_linear=false
+            ),
+            st.x,
+            dx,
+        )
+        _linear_ineq_barrier_hprod!(yx, m, st.x, dx, st.mu, op.opts)
     end
     for (k, (c, set, mode)) in enumerate(m.setcons)
         effm = _eff_mode(mode, st.mu, op.opts)

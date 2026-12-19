@@ -32,6 +32,18 @@ time and enter the barrier as scalars:
 | `PSDCone(d)` | semidefinite barrier oracle (below) |
 | `Reals` | no constraint |
 
+## Hybrid constraints and slacks
+
+Hybrid models can mix classical inequalities/equalities with set constraints
+(including `SetProduct` components and legacy `add_sd_constraint!` blocks):
+
+- With the default `slacks=false`, inequality rows and PSD/set constraints
+  enter the barrier directly; no inequality slack variables are created.
+- With `slacks=true`, inequality rows (including order-set components of a
+  `SetProduct`) are rewritten as equalities `c_I(x) + s = 0` with `s >= 0`
+  and an explicit slack barrier. Equality constraints stay equality rows, and
+  PSD/set components remain barrier set constraints.
+
 ## Semidefinite constraints
 
 `PSDCone` constraints require a strictly feasible (positive definite)

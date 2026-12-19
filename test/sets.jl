@@ -123,3 +123,62 @@ end
         IPMOptions(),
     )
 end
+
+@testitem "Hybrid inequality, equality and PSD constraints" begin
+    using NonconvexInteriorPoint, LinearAlgebra
+
+    const N = NonconvexInteriorPoint
+
+    function make_hybrid(; use_product::Bool, with_eq::Bool)
+        m = Model(x -> (x[1] - 0.5)^2 + (x[2] - 0.4)^2 + (x[3] - 0.5)^2)
+        addvar!(m, [0.1, -0.5, 0.1], [2.0, 0.5, 2.0]; init=[0.3, 0.05, 0.3])
+        if use_product
+            if with_eq
+                add_set_constraint!(
+                    m,
+                    x -> (x[1] + x[3] - 0.7, x[1] - x[3], [x[1] x[2]; x[2] x[3]]),
+                    SetProduct((LessThan(0.0), EqualTo(0.0), PSDCone(2))),
+                )
+            else
+                add_set_constraint!(
+                    m,
+                    x -> (x[1] + x[3] - 0.7, [x[1] x[2]; x[2] x[3]]),
+                    SetProduct((LessThan(0.0), PSDCone(2))),
+                )
+            end
+        else
+            add_ineq_constraint!(m, x -> x[1] + x[3] - 0.7)
+            with_eq && add_eq_constraint!(m, x -> x[1] - x[3])
+            add_sd_constraint!(m, x -> [x[1] x[2]; x[2] x[3]])
+        end
+        return m
+    end
+
+    for use_product in (true, false), with_eq in (false, true)
+        m = make_hybrid(; use_product=use_product, with_eq=with_eq)
+        x0 = [0.3, 0.05, 0.3]
+        vm, _, _ = NonconvexCore.tovecmodel(m, x0)
+        ipm_u = N.build_ipm_model(vm, IPMOptions())
+        ipm_s = N.build_ipm_model(vm, IPMOptions(slacks=true))
+
+        # PSD stays a barrier set constraint in both paths; the inequality
+        # is barriered without a slack in unslacked and slacked otherwise.
+        @test length(ipm_u.setcons) == 1
+        @test length(ipm_s.setcons) == 1
+        @test N.n_slacked_rows(ipm_u) == 0
+        @test N.n_slacked_rows(ipm_s) == 1
+        @test N.mE(ipm_u) == (with_eq ? 1 : 0)
+        @test N.mE(ipm_s) == (with_eq ? 1 : 0)
+        @test N.mI(ipm_u) == 1
+        @test N.mI(ipm_s) == 1
+
+        ru = optimize(m, IPMAlg(), x0; options=IPMOptions(max_iter=100, tol=1e-5))
+        rs = optimize(
+            m, IPMAlg(), x0; options=IPMOptions(slacks=true, max_iter=100, tol=1e-5)
+        )
+        @test ru.status == :converged
+        @test rs.status == :converged
+        @test ru.minimizer ≈ [0.35, 0.35, 0.35] atol = 1e-4
+        @test rs.minimizer ≈ [0.35, 0.35, 0.35] atol = 1e-4
+    end
+end

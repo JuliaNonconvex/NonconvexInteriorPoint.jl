@@ -130,6 +130,23 @@ end
     @test r.status == :converged
     @test r.minimizer ≈ [0.5, 0.5] atol = 1e-3
 
+    # First-order feasibility restoration for an infeasible start.
+    mf = Model(x -> x[1]^2 + x[2]^2)
+    addvar!(mf, [-5.0, -5.0], [5.0, 5.0])
+    add_ineq_constraint!(mf, x -> 1.0 - x[1] - x[2])
+    rf = optimize(
+        mf,
+        IPMAlg(),
+        [0.2, 0.1];
+        options=IPMOptions(
+            inner=FirstOrderInnerAlg(),
+            inner_options=FirstOrderInnerOptions(tol=1e-6, rel_tol=1e-8, max_iter=100),
+            tol=1e-6,
+        ),
+    )
+    @test rf.status == :converged
+    @test rf.minimizer ≈ [0.5, 0.5] atol = 1e-3
+
     # FirstOrderInnerAlg does not handle equality constraints.
     meq = Model(x -> x[1]^2 + x[2]^2)
     addvar!(meq, [-5.0, -5.0], [5.0, 5.0])

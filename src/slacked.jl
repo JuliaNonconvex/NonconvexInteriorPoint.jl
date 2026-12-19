@@ -831,6 +831,7 @@ end
 function _slacked_lagrangian(
     m::IPMModel, lamE::AbstractVector, lamI::AbstractVector;
     mu::Float64=0.0, opts::Union{Nothing,IPMOptions}=nothing,
+    include_linear_barriers::Bool=true,
 )
     return function (x)
         L = _aug_objective(m, x)
@@ -856,7 +857,8 @@ function _slacked_lagrangian(
                     L += _scalar_barrier(-v, mu, sel.ineq_type)
                 end
             end
-            if m.linAineq !== nothing && any(m.lin_ineq_barrier)
+            if include_linear_barriers &&
+                m.linAineq !== nothing && any(m.lin_ineq_barrier)
                 for v in (m.linAineq * x .- m.linbineq)[m.lin_ineq_barrier]
                     L += _scalar_barrier(-v, mu, sel.ineq_type)
                 end
@@ -1103,16 +1105,30 @@ function _assemble_slacked_hessian_dense!(
         _jump_slacked_lagrangian_hessian!(H, m, st.x, st.lamE, st.lamI; mu=st.mu, opts=opts)
     else
         try
-            copyto!(H, value_hessian(_slacked_lagrangian(m, st.lamE, st.lamI; mu=st.mu, opts=opts), st.x))
+            copyto!(H, value_hessian(
+                _slacked_lagrangian(
+                    m, st.lamE, st.lamI; mu=st.mu, opts=opts,
+                    include_linear_barriers=false,
+                ),
+                st.x,
+            ))
         catch
         end
+        _add_linear_ineq_barrier_hessian!(H, m, st.x, st.mu, opts)
     end
     for (k, (c, set, mode)) in enumerate(m.setcons)
         Hh = similar(H)
-        sd_barrier_hess_x!(
-            Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)), opts.barrier.sd_type, opts
-        )
-        H .+= st.mu .* Hh
+        fill!(Hh, 0.0)
+        ok = try
+            sd_barrier_hess_x!(
+                Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
+                opts.barrier.sd_type, opts,
+            )
+            true
+        catch
+            false
+        end
+        ok && (H .+= st.mu .* Hh)
     end
     σx = _slacked_sigma_x(st, m, opts)
     @inbounds for i in 1:n
@@ -2021,10 +2037,20 @@ function _slacked_hessian_sparse_generic(
             end
         end
     else
+        set_included = false
         try
             Hsp = sparse(NonconvexCore.sparse_hessian(
-                _slacked_lagrangian(m, st.lamE, st.lamI; mu=st.mu, opts=opts), st.x
+                _slacked_lagrangian(
+                    m, st.lamE, st.lamI; mu=st.mu, opts=opts,
+                    include_linear_barriers=false,
+                ),
+                st.x,
             ))
+            if m.linAineq !== nothing && any(m.lin_ineq_barrier)
+                Hlin = zeros(n, n)
+                _add_linear_ineq_barrier_hessian!(Hlin, m, st.x, st.mu, opts)
+                Hsp = Hsp + sparse(Hlin)
+            end
         catch
             Hd = _assemble_slacked_hessian_dense!(zeros(n, n), m, st, opts)
             # remove σx from the dense helper; it is added below
@@ -2033,6 +2059,22 @@ function _slacked_hessian_sparse_generic(
                 Hd[i, i] -= σx[i]
             end
             Hsp = sparse(Hd)
+            set_included = true
+        end
+        if !set_included && !isempty(m.setcons)
+            for (k, (c, set, mode)) in enumerate(m.setcons)
+                Hd = zeros(n, n)
+                ok = try
+                    sd_barrier_hess_x!(
+                        Hd, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
+                        opts.barrier.sd_type, opts,
+                    )
+                    true
+                catch
+                    false
+                end
+                ok && (Hsp = Hsp + sparse(st.mu .* Hd))
+            end
         end
     end
     σx = _slacked_sigma_x(st, m, opts)
@@ -3108,18 +3150,34 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                     )
                 else
                     try
-                        value_hessian(_slacked_lagrangian(m, st.lamE, st.lamI; mu=st.mu, opts=opts), st.x)
+                        Hsc = value_hessian(
+                            _slacked_lagrangian(
+                                m, st.lamE, st.lamI; mu=st.mu, opts=opts,
+                                include_linear_barriers=false,
+                            ),
+                            st.x,
+                        )
+                        _add_linear_ineq_barrier_hessian!(
+                            Hsc, m, st.x, st.mu, opts
+                        )
+                        Hsc
                     catch
                         zeros(n, n)
                     end
                 end
                 for (k, (c, set, mode2)) in enumerate(m.setcons)
                     Hh = similar(H)
-                    sd_barrier_hess_x!(
-                        Hh, c, set, st.x, Val(_eff_mode(mode2, st.mu, opts)),
-                        opts.barrier.sd_type, opts,
-                    )
-                    H .+= st.mu .* Hh
+                    fill!(Hh, 0.0)
+                    ok = try
+                        sd_barrier_hess_x!(
+                            Hh, c, set, st.x, Val(_eff_mode(mode2, st.mu, opts)),
+                            opts.barrier.sd_type, opts,
+                        )
+                        true
+                    catch
+                        false
+                    end
+                    ok && (H .+= st.mu .* Hh)
                 end
                 σx = _slacked_sigma_x(st, m, opts)
                 @inbounds for i in 1:n
@@ -3872,15 +3930,30 @@ function LinearAlgebra.mul!(y, op::SlackedKKTOp, u)
             yx, m, st.x, dx, st.lamE, st.lamI; mu=st.mu, opts=op.opts
         )
     else
-        hvp!(yx, _slacked_lagrangian(m, st.lamE, st.lamI; mu=st.mu, opts=op.opts), st.x, dx)
+        hvp!(
+            yx,
+            _slacked_lagrangian(
+                m, st.lamE, st.lamI; mu=st.mu, opts=op.opts,
+                include_linear_barriers=false,
+            ),
+            st.x,
+            dx,
+        )
+        _linear_ineq_barrier_hprod!(yx, m, st.x, dx, st.mu, op.opts)
     end
     for (k, (c, set, mode)) in enumerate(m.setcons)
         effm = _eff_mode(mode, st.mu, op.opts)
         bar = similar(yx)
-        sd_barrier_hess_x_prod!(
-            bar, c, set, st.x, dx, Val(effm), op.opts.barrier.sd_type, op.opts
-        )
-        yx .+= st.mu .* bar
+        fill!(bar, 0.0)
+        ok = try
+            sd_barrier_hess_x_prod!(
+                bar, c, set, st.x, dx, Val(effm), op.opts.barrier.sd_type, op.opts
+            )
+            true
+        catch
+            false
+        end
+        ok && (yx .+= st.mu .* bar)
     end
     @inbounds for i in 1:n
         yx[i] += (op.σx[i] + op.δw) * dx[i]

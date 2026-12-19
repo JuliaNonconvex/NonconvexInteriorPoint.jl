@@ -83,10 +83,14 @@ function optimize!(workspace::IPMWorkspace)
             !isempty(r1.minimizer)
             remaining = opts.max_time - (time() - t0)
             if remaining > 1.0
-                r2 = _ipm_solve!(
-                    m, opts; x0=r1.minimizer, skip_feasibility=true,
-                    max_time_budget=remaining,
-                )
+                r2 = try
+                    _ipm_solve!(
+                        m, opts; x0=r1.minimizer, skip_feasibility=true,
+                        max_time_budget=remaining,
+                    )
+                catch
+                    nothing
+                end
                 if r2 isa IPMResult &&
                     (r2.status === :converged || r2.minimum <= r1.minimum)
                     r1 = r2
@@ -894,10 +898,6 @@ function _ipm_solve_inner_first_order!(m::IPMModel, opts::IPMOptions, x0::Vector
             "PercivalAlg() or IpoptAlg() for equality-constrained models",
         ),
     )
-    if !_strictly_feasible_zone(m, x)
-        opts.verbose && println("feasibility stage: restoring feasibility")
-        _feasibility_stage!(m, x, opts; deadline=t0 + opts.max_time)
-    end
     inner_opts = if opts.inner_options === nothing
         FirstOrderInnerOptions()
     elseif opts.inner_options isa FirstOrderInnerOptions
@@ -910,19 +910,34 @@ function _ipm_solve_inner_first_order!(m::IPMModel, opts::IPMOptions, x0::Vector
             ),
         )
     end
+    feasibility_state = _FirstOrderInnerState()
+    if !_strictly_feasible_zone(m, x)
+        opts.verbose && println("feasibility stage: restoring feasibility")
+        _first_order_feasibility_stage!(m, x, opts, inner_opts, feasibility_state, t0)
+    end
     mu = opts.primal_mu_init
     st = IPMState(m, x, mu)
-    fo_state = _FirstOrderInnerState()
+    fo_state = feasibility_state
+    _first_order_clear!(fo_state)
     for iter in 1:opts.max_iter
         if time() - t0 > opts.max_time
-            return _final_result(m, st, :time_limit, iter, opts)
+            return _final_result(m, st, :time_limit, iter, opts; compute_projected_dual=false)
         end
         r = _first_order_inner_solve!(m, opts, st.x, st.mu, inner_opts, fo_state, t0)
         copyto!(st.x, r.minimizer)
         st.lamE .= 0.0
-        st.f = _aug_objective(m, st.x)
-        m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
-        barrier_gradient!(st.gf, m, st.x, st.mu, opts)
+        if isfinite(r.raw_objective)
+            st.f = r.raw_objective
+        else
+            st.f = _aug_objective(m, st.x)
+            m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
+        end
+        if r.gradient !== nothing
+            copyto!(st.gf, r.gradient)
+        else
+            barrier_gradient!(st.gf, m, st.x, st.mu, opts)
+            m.counter[] += 1
+        end
         _load_slacks!(m, st, opts)
         if st.mu <= opts.mu_min &&
             st.mu <= 1e-9 &&
@@ -933,12 +948,12 @@ function _ipm_solve_inner_first_order!(m::IPMModel, opts::IPMOptions, x0::Vector
                 isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
                 _set_violation(m, st.x),
             )
-            primal_inf <= opts.tol && return _final_result(m, st, :converged, iter, opts)
+            primal_inf <= opts.tol && return _final_result(m, st, :converged, iter, opts; compute_projected_dual=false)
         end
         status, _, _ = _outer_update!(m, st, opts, iter, t0)
-        status === :continue || return _final_result(m, st, status, iter, opts)
+        status === :continue || return _final_result(m, st, status, iter, opts; compute_projected_dual=false)
     end
-    return _final_result(m, st, :max_iter, opts.max_iter, opts)
+    return _final_result(m, st, :max_iter, opts.max_iter, opts; compute_projected_dual=false)
 end
 
 function _ipm_solve_inner!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
@@ -1756,6 +1771,7 @@ end
 function _final_result(
     m::IPMModel, st::IPMState, status::Symbol, iterations::Int, opts::IPMOptions;
     reason::Union{Nothing,Symbol}=nothing,
+    compute_projected_dual::Bool=true,
 )
     primal_inf = max(
         isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
@@ -1765,20 +1781,23 @@ function _final_result(
     rstat = copy(st.gf)
     _jteq_λ!(rstat, m, st.x, st.lamE)
     dual_inf = isempty(rstat) ? 0.0 : maximum(abs, rstat)
-    gf_true = zeros(m.n)
-    _objective_gradient(m, st.x, gf_true)
-    m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
-    dual_proj = _projected_dual(m, st.x, gf_true)
-    proj_scale = max(1.0, maximum(abs, gf_true; init = 0.0))
-    proj_tol = max(
-        opts.projected_dual_factor * opts.tol * proj_scale,
-        opts.projected_dual_tolerance,
-    )
+    dual_proj = NaN
+    if compute_projected_dual
+        gf_true = zeros(m.n)
+        _objective_gradient(m, st.x, gf_true)
+        m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
+        dual_proj = _projected_dual(m, st.x, gf_true)
+        proj_scale = max(1.0, maximum(abs, gf_true; init = 0.0))
+        proj_tol = max(
+            opts.projected_dual_factor * opts.tol * proj_scale,
+            opts.projected_dual_tolerance,
+        )
+    end
     # Practical-convergence upgrade: the endgame can stall the μ schedule or
     # the line search at a point that is already primal-feasible and
     # stationarity-close; report it as converged instead of a failure.
     upgraded = false
-    if status in (:diverged, :max_iter)
+    if compute_projected_dual && status in (:diverged, :max_iter)
         if primal_inf <= max(100 * opts.tol, 1e-6) && dual_proj <= proj_tol
             status = :converged
             upgraded = true

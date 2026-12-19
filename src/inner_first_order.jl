@@ -84,15 +84,37 @@ mutable struct _FirstOrderInnerState
     S::Vector{Vector{Float64}}
     Y::Vector{Vector{Float64}}
     gamma::Float64
+    q::Vector{Float64}
+    alpha::Vector{Float64}
+    gp_old::Vector{Float64}
+    yvec::Vector{Float64}
+    wbuf::Vector{Float64}
+    lin_v::Vector{Float64}
+    lin_w::Vector{Float64}
 end
-_FirstOrderInnerState() = _FirstOrderInnerState(Vector{Float64}[], Vector{Float64}[], 1.0)
+function _FirstOrderInnerState()
+    return _FirstOrderInnerState(
+        Vector{Float64}[],
+        Vector{Float64}[],
+        1.0,
+        Float64[],
+        Float64[],
+        Float64[],
+        Float64[],
+        Float64[],
+        Float64[],
+        Float64[],
+    )
+end
 
 struct FirstOrderInnerResult <: AbstractResult
     minimizer::Vector{Float64}
     minimum::Float64
+    raw_objective::Float64
     status::Symbol
     fcalls::Int
     iterations::Int
+    gradient::Union{Nothing,Vector{Float64}}
 end
 
 function _first_order_clear!(state::_FirstOrderInnerState)
@@ -114,8 +136,8 @@ function _first_order_push!(
         popfirst!(state.S)
         popfirst!(state.Y)
     end
-    push!(state.S, s)
-    push!(state.Y, y)
+    push!(state.S, copy(s))
+    push!(state.Y, copy(y))
     state.gamma = sy / yy
     return state
 end
@@ -130,8 +152,11 @@ function _first_order_direction!(
         end
         return d
     end
-    q = copy(g)
-    α = Vector{Float64}(undef, k)
+    q = state.q
+    resize!(q, length(g))
+    copyto!(q, g)
+    α = state.alpha
+    resize!(α, k)
     @inbounds for i in k:-1:1
         s = state.S[i]
         y = state.Y[i]
@@ -223,12 +248,18 @@ end
 # objective gradient from one reverse pass and analytic/adjoint barrier terms.
 # Mirrors `barrier_objective_ext` exactly for non-JuMP models.
 function _first_order_value_gradient!(
-    g::AbstractVector, m::IPMModel, aug, x::AbstractVector, mu::Float64, opts::IPMOptions
+    g::AbstractVector,
+    m::IPMModel,
+    aug,
+    x::AbstractVector,
+    mu::Float64,
+    opts::IPMOptions,
+    state::_FirstOrderInnerState,
 )
     f, gobj = value_gradient(aug, x)
     gobj === nothing ? fill!(g, 0.0) : copyto!(g, gobj)
     φ = f
-    isfinite(φ) || return Inf
+    isfinite(φ) || return (Inf, f)
     sel = opts.barrier
     ε = 1e-6
     PEN = 1e8
@@ -241,30 +272,49 @@ function _first_order_value_gradient!(
             return PEN * t^2, 2 * PEN * t
         end
     end
+    w = state.wbuf
     for (k, c) in enumerate(m.nlineqs)
         m.nlineq_barrier[k] || continue
-        v = _vec(c(x))
-        w = Vector{Float64}(undef, length(v))
-        @inbounds for j in eachindex(v)
-            t = -v[j]
+        y, back = Zygote.pullback(c, x)
+        if y isa Number
+            resize!(w, 1)
+            t = -y
             val, dt = bval_dt(t)
             φ += val
-            w[j] = -dt
+            w[1] = -dt
+            seed = w[1]
+        else
+            v = y isa AbstractArray ? vec(y) : _vec(y)
+            nv = length(v)
+            resize!(w, nv)
+            @inbounds for j in 1:nv
+                t = -v[j]
+                val, dt = bval_dt(t)
+                φ += val
+                w[j] = -dt
+            end
+            seed = y isa AbstractArray ? reshape(w, size(y)) : w
         end
-        jtprod!(g, c, x, w)
+        gz = back(seed)
+        ge = gz === nothing ? nothing : (gz isa Tuple ? gz[1] : gz)
+        ge === nothing || (g .+= ge)
     end
     if m.linAineq !== nothing && any(m.lin_ineq_barrier)
-        v = m.linAineq * x .- m.linbineq
+        nrows = size(m.linAineq, 1)
+        v = resize!(state.lin_v, nrows)
+        wlin = resize!(state.lin_w, nrows)
+        mul!(v, m.linAineq, x)
+        @. v -= m.linbineq
+        fill!(wlin, 0.0)
         mask = m.lin_ineq_barrier
-        w = zeros(Float64, length(v))
         @inbounds for i in eachindex(mask)
             mask[i] || continue
             t = -v[i]
             val, dt = bval_dt(t)
             φ += val
-            w[i] = -dt
+            wlin[i] = -dt
         end
-        mul!(g, m.linAineq', w, 1.0, 1.0)
+        mul!(g, m.linAineq', wlin, 1.0, 1.0)
     end
     if sel.box
         @inbounds for i in 1:m.n
@@ -286,13 +336,156 @@ function _first_order_value_gradient!(
     for (k, (c, set, mode)) in enumerate(m.setcons)
         effm = _eff_mode(mode, mu, opts)
         bv = sd_barrier_value_c(c, set, x, Val(effm), sel.sd_type, opts)
-        isfinite(bv) || return Inf
+        isfinite(bv) || return (Inf, f)
         φ += mu * bv
-        grad = similar(g)
+        grad = resize!(state.wbuf, m.n)
         sd_barrier_grad_x!(grad, c, set, x, Val(effm), sel.sd_type, opts)
         g .+= mu .* grad
     end
-    return φ
+    return (φ, f)
+end
+
+# First-order feasibility restoration for the built-in first-order path:
+# projected L-BFGS on the C¹ violation objective, keeping box bounds enforced
+# so domain-limited models (e.g. stress^q with a density floor) stay valid.
+function _first_order_feasibility_stage!(
+    m::IPMModel,
+    x::Vector{Float64},
+    opts::IPMOptions,
+    inner::FirstOrderInnerOptions,
+    state::_FirstOrderInnerState,
+    t0::Float64,
+)
+    _strictly_feasible_zone(m, x) && return x
+    opts.feasibility_max_iter > 0 || return x
+    m.jump === nothing || begin
+        _feasibility_stage!(m, x, opts; deadline=t0 + opts.max_time)
+        return x
+    end
+    _first_order_clear!(state)
+    n = m.n
+    ε = opts.feasibility_margin
+    wstage = opts.feasibility_objective_weight
+    feas_obj = z -> begin
+        val = _violation_objective(m, z; ε=ε)
+        if wstage != 0.0 && m.obj !== nothing
+            val += wstage * m.obj_scale * m.obj(z)
+        end
+        val
+    end
+    xt = similar(x)
+    g = zeros(Float64, n)
+    gp = zeros(Float64, n)
+    blocked = falses(n)
+    d = zeros(Float64, n)
+    gnew = zeros(Float64, n)
+    svec = zeros(Float64, n)
+    f, grad0 = value_gradient(feas_obj, x)
+    m.counter[] += 1
+    grad0 === nothing ? fill!(g, 0.0) : copyto!(g, grad0)
+    isfinite(f) || return x
+    _first_order_projected_gradient!(gp, blocked, g, x, m, opts)
+    g0norm = maximum(abs, gp; init=0.0)
+    gtol = max(1e-8, 1e-6 * g0norm)
+    fcalls = 1
+    iter = 0
+    status = :max_iter
+    while iter < opts.feasibility_max_iter
+        time() > t0 + opts.max_time && break
+        _strictly_feasible_zone(m, x) && (status=:converged; break)
+        gnorm = maximum(abs, gp; init=0.0)
+        if gnorm <= gtol
+            status = :converged
+            break
+        end
+        accepted = false
+        fnew = f
+        ls_status = :line_search_failed
+        for attempt in 1:2
+            if attempt == 1
+                _first_order_direction!(d, gp, state)
+            else
+                _first_order_clear!(state)
+                @inbounds for i in 1:n
+                    d[i] = -gp[i]
+                end
+            end
+            @inbounds for i in 1:n
+                blocked[i] && (d[i] = 0.0)
+            end
+            dg = dot(gp, d)
+            if !(dg < 0.0) || !isfinite(dg)
+                attempt == 1 && continue
+                ls_status = :stalled
+                break
+            end
+            α = 1.0
+            if isempty(state.S)
+                gnorm2 = norm(gp)
+                gnorm2 > 0.0 && (α = min(1.0, 0.1 * sqrt(n) / gnorm2))
+            end
+            for ls in 1:inner.max_ls
+                time() > t0 + opts.max_time && (ls_status=:time_limit; break)
+                _first_order_clip!(xt, x, d, α, m, opts)
+                svec .= xt .- x
+                dg_actual = dot(g, svec)
+                if !(dg_actual < 0.0) || !isfinite(dg_actual)
+                    α *= inner.ls_backoff
+                    α < 1e-24 && break
+                    continue
+                end
+                trial_grad = false
+                if ls == 1
+                    ft, gradt = value_gradient(feas_obj, xt)
+                    m.counter[] += 1
+                    fcalls += 1
+                    if isfinite(ft)
+                        gradt === nothing ? fill!(gnew, 0.0) : copyto!(gnew, gradt)
+                        trial_grad = true
+                    end
+                else
+                    ft = feas_obj(xt)
+                    m.counter[] += 1
+                    fcalls += 1
+                end
+                if isfinite(ft) && ft <= f + inner.c1 * dg_actual
+                    accepted = true
+                    fnew = ft
+                    if !trial_grad
+                        fval, gradt = value_gradient(feas_obj, xt)
+                        fnew = fval
+                        m.counter[] += 1
+                        fcalls += 1
+                        gradt === nothing ? fill!(gnew, 0.0) : copyto!(gnew, gradt)
+                    end
+                    break
+                end
+                fcalls >= inner.max_feval && (ls_status=:max_feval; break)
+                α *= inner.ls_backoff
+                α < 1e-24 && break
+            end
+            accepted && break
+            (ls_status in (:time_limit, :max_feval, :stalled)) && break
+        end
+        accepted || break
+        resize!(state.gp_old, n)
+        copyto!(state.gp_old, gp)
+        x .= xt
+        f = fnew
+        g .= gnew
+        _first_order_projected_gradient!(gp, blocked, g, x, m, opts)
+        resize!(state.yvec, n)
+        @. state.yvec = gp - state.gp_old
+        _first_order_push!(state, svec, state.yvec, inner.memory)
+        iter += 1
+    end
+    _strictly_feasible_zone(m, x) ||
+        opts.verbose && println(
+            "first-order feasibility stage: residual violation remains " *
+            "$(_raw_violation_max(m, x))",
+        )
+    _first_order_clear!(state)
+    return x
 end
 
 # Solve one barrier subproblem at μ with projected L-BFGS.
@@ -319,15 +512,16 @@ function _first_order_inner_solve!(
     use_fast_eval = m.jump === nothing
     aug = use_fast_eval ? _aug_obj_closure(m) : nothing
 
-    f = if use_fast_eval
-        _first_order_value_gradient!(g, m, aug, x, mu, opts)
+    if use_fast_eval
+        f, raw_f = _first_order_value_gradient!(g, m, aug, x, mu, opts, state)
     else
-        fv, grad0 = value_gradient(f_eval, x)
+        f, grad0 = value_gradient(f_eval, x)
         grad0 === nothing ? fill!(g, 0.0) : copyto!(g, grad0)
-        fv
+        raw_f = _aug_objective(m, x)
     end
     m.counter[] += 1
-    isfinite(f) || return FirstOrderInnerResult(x, f, :not_strictly_feasible, 1, 0)
+    isfinite(f) ||
+        return FirstOrderInnerResult(x, f, raw_f, :not_strictly_feasible, 1, 0, nothing)
     _first_order_projected_gradient!(gp, blocked, g, x, m, opts)
     g0norm = maximum(abs, gp; init=0.0)
     gtol = inner.tol + inner.rel_tol * g0norm
@@ -344,6 +538,7 @@ function _first_order_inner_solve!(
         end
         accepted = false
         fnew = f
+        rawnew = raw_f
         trial_grad = false
         ls_status = :line_search_failed
         for attempt in 1:2
@@ -388,15 +583,19 @@ function _first_order_inner_solve!(
                     continue
                 end
                 trial_grad = false
+                trial_raw = raw_f
                 if ls == 1
-                    ft = if use_fast_eval
-                        _first_order_value_gradient!(gnew, m, aug, xt, mu, opts)
+                    if use_fast_eval
+                        ft, trial_raw = _first_order_value_gradient!(
+                            gnew, m, aug, xt, mu, opts, state
+                        )
                     else
                         fv, gradt = value_gradient(f_eval, xt)
                         if isfinite(fv)
                             gradt === nothing ? fill!(gnew, 0.0) : copyto!(gnew, gradt)
                         end
-                        fv
+                        ft = fv
+                        trial_raw = _aug_objective(m, xt)
                     end
                     m.counter[] += 1
                     fcalls += 1
@@ -411,6 +610,9 @@ function _first_order_inner_solve!(
                 if isfinite(ft) && ft <= f + inner.c1 * dg_actual
                     accepted = true
                     fnew = ft
+                    if trial_grad
+                        rawnew = trial_raw
+                    end
                     ls_status = :accepted
                     break
                 end
@@ -421,11 +623,13 @@ function _first_order_inner_solve!(
             if accepted
                 if !trial_grad
                     if use_fast_eval
-                        fgrad = _first_order_value_gradient!(gnew, m, aug, xt, mu, opts)
+                        fgrad, rawnew = _first_order_value_gradient!(
+                            gnew, m, aug, xt, mu, opts, state
+                        )
                     else
                         fgrad, gradt = value_gradient(f_eval, xt)
                         gradt === nothing ? fill!(gnew, 0.0) : copyto!(gnew, gradt)
-                        fgrad
+                        rawnew = _aug_objective(m, xt)
                     end
                     m.counter[] += 1
                     fcalls += 1
@@ -435,14 +639,16 @@ function _first_order_inner_solve!(
             (ls_status in (:time_limit, :max_feval, :stalled)) && break
         end
         accepted || (status=ls_status; break)
-        s = copy(svec)
         x .= xt
         f = fnew
-        gp_old = copy(gp)
+        raw_f = rawnew
+        resize!(state.gp_old, n)
+        copyto!(state.gp_old, gp)
         g .= gnew
         _first_order_projected_gradient!(gp, blocked, g, x, m, opts)
-        y = gp .- gp_old
-        _first_order_push!(state, s, y, inner.memory)
+        resize!(state.yvec, n)
+        @. state.yvec = gp - state.gp_old
+        _first_order_push!(state, svec, state.yvec, inner.memory)
         iter += 1
         fcalls >= inner.max_feval && (status=:max_feval; break)
         if iter == inner.max_iter
@@ -450,5 +656,7 @@ function _first_order_inner_solve!(
         end
     end
 
-    return FirstOrderInnerResult(copy(x), f, status, fcalls, iter)
+    return FirstOrderInnerResult(
+        copy(x), f, raw_f, status, fcalls, iter, use_fast_eval ? copy(g) : nothing
+    )
 end
