@@ -1104,31 +1104,22 @@ function _assemble_slacked_hessian_dense!(
         end
         _jump_slacked_lagrangian_hessian!(H, m, st.x, st.lamE, st.lamI; mu=st.mu, opts=opts)
     else
-        try
-            copyto!(H, value_hessian(
-                _slacked_lagrangian(
-                    m, st.lamE, st.lamI; mu=st.mu, opts=opts,
-                    include_linear_barriers=false,
-                ),
-                st.x,
-            ))
-        catch
-        end
+        copyto!(H, value_hessian(
+            _slacked_lagrangian(
+                m, st.lamE, st.lamI; mu=st.mu, opts=opts,
+                include_linear_barriers=false,
+            ),
+            st.x,
+        ))
         _add_linear_ineq_barrier_hessian!(H, m, st.x, st.mu, opts)
     end
     for (k, (c, set, mode)) in enumerate(m.setcons)
         Hh = similar(H)
-        fill!(Hh, 0.0)
-        ok = try
-            sd_barrier_hess_x!(
-                Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
-                opts.barrier.sd_type, opts,
-            )
-            true
-        catch
-            false
-        end
-        ok && (H .+= st.mu .* Hh)
+        sd_barrier_hess_x!(
+            Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
+            opts.barrier.sd_type, opts,
+        )
+        H .+= st.mu .* Hh
     end
     σx = _slacked_sigma_x(st, m, opts)
     @inbounds for i in 1:n
@@ -1948,31 +1939,20 @@ end
 # rows, non-set constraints): assemble the dense Hessian/Jacobian blocks once
 # and convert to scaled sparse KKT matrices per regularization trial.
 # Sparse slacked Jacobian for the generic sparse path: uses the evaluator
-# sparse Jacobian for JuMP rows and sparse AD for native rows (falling back
-# to sparse(dense Jacobian) when sparse AD is unavailable).
+# sparse Jacobian for JuMP rows and sparse AD for native rows.
 function _slacked_jacobian_sparse_any(m::IPMModel, x::AbstractVector)
     if m.jump !== nothing
         return _jump_slacked_jacobian_sparse(m, x)
     end
     parts = SparseMatrixCSC{Float64,Int}[]
     for c in m.nleqs
-        Jc = try
-            NonconvexCore.sparse_jacobian(c, x)
-        catch
-            _, Jd = value_jacobian(c, x)
-            sparse(Jd)
-        end
+        Jc = NonconvexCore.sparse_jacobian(c, x)
         push!(parts, Jc)
     end
     m.linAeq !== nothing && push!(parts, m.linAeq)
     for (k, c) in enumerate(m.nlineqs)
         m.nlineq_barrier[k] && continue
-        Jc = try
-            NonconvexCore.sparse_jacobian(c, x)
-        catch
-            _, Jd = value_jacobian(c, x)
-            sparse(Jd)
-        end
+        Jc = NonconvexCore.sparse_jacobian(c, x)
         push!(parts, Jc)
     end
     if m.linAineq !== nothing && any(.!m.lin_ineq_barrier)
@@ -2023,58 +2003,29 @@ function _slacked_hessian_sparse_generic(
             Hsp = Hsp + sparse(transpose(W)) * W
         end
         if _has_native_slacked_lagrangian(m)
-            try
-                ncl = z -> _native_slacked_lagrangian_value(m, z, st.lamE, st.lamI)
-                Hsp = Hsp + sparse(NonconvexCore.sparse_hessian(ncl, st.x))
-            catch
-                Hd = zeros(n, n)
-                ncl = z -> _native_slacked_lagrangian_value(m, z, st.lamE, st.lamI)
-                try
-                    Hd .+= value_hessian(ncl, st.x)
-                catch
-                end
-                Hsp = Hsp + sparse(Hd)
-            end
+            ncl = z -> _native_slacked_lagrangian_value(m, z, st.lamE, st.lamI)
+            Hsp = Hsp + sparse(NonconvexCore.sparse_hessian(ncl, st.x))
         end
     else
-        set_included = false
-        try
-            Hsp = sparse(NonconvexCore.sparse_hessian(
-                _slacked_lagrangian(
-                    m, st.lamE, st.lamI; mu=st.mu, opts=opts,
-                    include_linear_barriers=false,
-                ),
-                st.x,
-            ))
-            if m.linAineq !== nothing && any(m.lin_ineq_barrier)
-                Hlin = zeros(n, n)
-                _add_linear_ineq_barrier_hessian!(Hlin, m, st.x, st.mu, opts)
-                Hsp = Hsp + sparse(Hlin)
-            end
-        catch
-            Hd = _assemble_slacked_hessian_dense!(zeros(n, n), m, st, opts)
-            # remove σx from the dense helper; it is added below
-            σx = _slacked_sigma_x(st, m, opts)
-            @inbounds for i in 1:n
-                Hd[i, i] -= σx[i]
-            end
-            Hsp = sparse(Hd)
-            set_included = true
+        Hsp = sparse(NonconvexCore.sparse_hessian(
+            _slacked_lagrangian(
+                m, st.lamE, st.lamI; mu=st.mu, opts=opts,
+                include_linear_barriers=false,
+            ),
+            st.x,
+        ))
+        if m.linAineq !== nothing && any(m.lin_ineq_barrier)
+            Hlin = zeros(n, n)
+            _add_linear_ineq_barrier_hessian!(Hlin, m, st.x, st.mu, opts)
+            Hsp = Hsp + sparse(Hlin)
         end
-        if !set_included && !isempty(m.setcons)
-            for (k, (c, set, mode)) in enumerate(m.setcons)
-                Hd = zeros(n, n)
-                ok = try
-                    sd_barrier_hess_x!(
-                        Hd, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
-                        opts.barrier.sd_type, opts,
-                    )
-                    true
-                catch
-                    false
-                end
-                ok && (Hsp = Hsp + sparse(st.mu .* Hd))
-            end
+        for (k, (c, set, mode)) in enumerate(m.setcons)
+            Hd = zeros(n, n)
+            sd_barrier_hess_x!(
+                Hd, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
+                opts.barrier.sd_type, opts,
+            )
+            Hsp = Hsp + sparse(st.mu .* Hd)
         end
     end
     σx = _slacked_sigma_x(st, m, opts)
@@ -3149,35 +3100,25 @@ function _ipm_solve_slacked!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
                         mu=st.mu, opts=opts,
                     )
                 else
-                    try
-                        Hsc = value_hessian(
-                            _slacked_lagrangian(
-                                m, st.lamE, st.lamI; mu=st.mu, opts=opts,
-                                include_linear_barriers=false,
-                            ),
-                            st.x,
-                        )
-                        _add_linear_ineq_barrier_hessian!(
-                            Hsc, m, st.x, st.mu, opts
-                        )
-                        Hsc
-                    catch
-                        zeros(n, n)
-                    end
+                    Hsc = value_hessian(
+                        _slacked_lagrangian(
+                            m, st.lamE, st.lamI; mu=st.mu, opts=opts,
+                            include_linear_barriers=false,
+                        ),
+                        st.x,
+                    )
+                    _add_linear_ineq_barrier_hessian!(
+                        Hsc, m, st.x, st.mu, opts
+                    )
+                    Hsc
                 end
                 for (k, (c, set, mode2)) in enumerate(m.setcons)
                     Hh = similar(H)
-                    fill!(Hh, 0.0)
-                    ok = try
-                        sd_barrier_hess_x!(
-                            Hh, c, set, st.x, Val(_eff_mode(mode2, st.mu, opts)),
-                            opts.barrier.sd_type, opts,
-                        )
-                        true
-                    catch
-                        false
-                    end
-                    ok && (H .+= st.mu .* Hh)
+                    sd_barrier_hess_x!(
+                        Hh, c, set, st.x, Val(_eff_mode(mode2, st.mu, opts)),
+                        opts.barrier.sd_type, opts,
+                    )
+                    H .+= st.mu .* Hh
                 end
                 σx = _slacked_sigma_x(st, m, opts)
                 @inbounds for i in 1:n
@@ -3944,16 +3885,10 @@ function LinearAlgebra.mul!(y, op::SlackedKKTOp, u)
     for (k, (c, set, mode)) in enumerate(m.setcons)
         effm = _eff_mode(mode, st.mu, op.opts)
         bar = similar(yx)
-        fill!(bar, 0.0)
-        ok = try
-            sd_barrier_hess_x_prod!(
-                bar, c, set, st.x, dx, Val(effm), op.opts.barrier.sd_type, op.opts
-            )
-            true
-        catch
-            false
-        end
-        ok && (yx .+= st.mu .* bar)
+        sd_barrier_hess_x_prod!(
+            bar, c, set, st.x, dx, Val(effm), op.opts.barrier.sd_type, op.opts
+        )
+        yx .+= st.mu .* bar
     end
     @inbounds for i in 1:n
         yx[i] += (op.σx[i] + op.δw) * dx[i]

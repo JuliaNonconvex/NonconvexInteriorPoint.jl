@@ -82,15 +82,15 @@ function optimize!(workspace::IPMWorkspace)
         if r1 isa IPMResult && r1.status !== :converged && r1.status !== :time_limit &&
             !isempty(r1.minimizer)
             remaining = opts.max_time - (time() - t0)
-            if remaining > 1.0
-                r2 = try
-                    _ipm_solve!(
-                        m, opts; x0=r1.minimizer, skip_feasibility=true,
-                        max_time_budget=remaining,
-                    )
-                catch
-                    nothing
-                end
+            restart_feasible = all(
+                s -> barrier_strictly_feasible(s[1], s[2], r1.minimizer),
+                m.setcons,
+            )
+            if remaining > 1.0 && restart_feasible
+                r2 = _ipm_solve!(
+                    m, opts; x0=r1.minimizer, skip_feasibility=true,
+                    max_time_budget=remaining,
+                )
                 if r2 isa IPMResult &&
                     (r2.status === :converged || r2.minimum <= r1.minimum)
                     r1 = r2

@@ -6,24 +6,13 @@
 Hessian-vector product `∇²f(x) v` of the scalar-valued function `f`, computed
 with DifferentiationInterface's second-order machinery (forward-over-reverse,
 `SecondOrder(AutoForwardDiff(), backend)`) using NonconvexCore's configured
-AD backend (`AutoZygote` by default). Falls back to the dense Hessian (and
-then to zeros) when the second-order machinery fails.
+AD backend (`AutoZygote` by default). Errors raised while differentiating `f`
+are propagated to the caller.
 """
 function hvp(f::Function, x::AbstractVector, v::AbstractVector)
-    try
-        backend = _second_order_backend()
-        prep = DI.prepare_hvp(f, backend, x, (v,))
-        return DI.hvp(f, prep, backend, x, (v,))[1]
-    catch
-        # Fallback: dense Hessian times vector via the second-order backend
-        # of NonconvexCore (constant functions give a zero Hessian).
-        try
-            H = value_hessian(f, x)
-            return H * v
-        catch
-            return zeros(eltype(x), length(x))
-        end
-    end
+    backend = _second_order_backend()
+    prep = DI.prepare_hvp(f, backend, x, (v,))
+    return DI.hvp(f, prep, backend, x, (v,))[1]
 end
 
 # Forward-over-reverse second-order backend with NonconvexCore's configured

@@ -1,5 +1,6 @@
 @testitem "Internal fallbacks and conversions" begin
     using NonconvexInteriorPoint, NonconvexCore, NonconvexSemidefinite, LinearAlgebra
+    import JuMP
     const N = NonconvexInteriorPoint
 
     # a set with no barrier oracle / conversion support
@@ -17,11 +18,10 @@
     @test_throws ArgumentError N.barrier_value_c(c, set, x, Val(:dense), opts)
     @test_throws ArgumentError N.barrier_grad_x!(zeros(2), c, set, x, Val(:dense), opts)
     @test_throws ArgumentError N.barrier_hess_x!(zeros(2, 2), c, set, x, Val(:dense), opts)
-    # the Hessian-product fallback silently degrades to zeros (the hvp
-    # fallback absorbs the failed differentiation)
-    y0 = zeros(2)
-    N.barrier_hess_x_prod!(y0, c, set, x, [0.3, -0.2], Val(:dense), opts)
-    @test y0 == zeros(2)
+    # differentiation errors propagate instead of being masked by zeros
+    @test_throws Exception N.barrier_hess_x_prod!(
+        zeros(2), c, set, x, [0.3, -0.2], Val(:dense), opts
+    )
     @test_throws ArgumentError N.barrier_strictly_feasible(c, set, x)
 
     # Reals has an empty barrier
@@ -166,11 +166,60 @@
     )
     @test_throws ArgumentError N.barrier_value_c(cpsd, PSDCone(2), xpsd, Val(:bogus), opts)
 
-    # --- ad.jl: the Hessian-product fallbacks ----------------------------
-    # a mutating function breaks both the prepared hvp and the dense
-    # Hessian: the fallbacks return zeros
+    # --- ad.jl: Hessian-product errors propagate --------------------------
     v = [1.0, 2.0, 3.0]
-    @test N.hvp(x -> (y=copy(x); y[1]=0.0; sum(y)), [1.0, 2.0], v[1:2]) ≈ zeros(2)
+    @test_throws Exception N.hvp(x -> (y=copy(x); y[1]=0.0; sum(y)), [1.0, 2.0], v[1:2])
+    # A user constraint that supports first-order differentiation but errors
+    # on second-order AD must propagate through both IPM paths.
+    struct DualIntolerantPSD end
+    function (::DualIntolerantPSD)(z)
+        eltype(z) === Float64 || error("user function does not support Dual")
+        return [z[1] z[2]; z[2] z[3]]
+    end
+    fpsd = DualIntolerantPSD()
+    mpsd = Model(z -> sum(abs2, z .- 0.5))
+    addvar!(mpsd, [0.1, -0.5, 0.1], [2.0, 0.5, 2.0]; init=[0.5, 0.0, 0.5])
+    add_set_constraint!(mpsd, z -> fpsd(z), PSDCone(2))
+    @test_throws ErrorException optimize(
+        mpsd, IPMAlg(), [0.5, 0.0, 0.5]; options=IPMOptions(max_iter=2)
+    )
+    @test_throws ErrorException optimize(
+        mpsd, IPMAlg(), [0.5, 0.0, 0.5]; options=IPMOptions(slacks=true, max_iter=2)
+    )
+    # Mixed JuMP/native models: user errors in native AD callbacks must not
+    # be swallowed by the JuMP Hessian assembly.
+    jm_natobj = JuMP.Model()
+    JuMP.@variable(jm_natobj, -5.0 <= y[1:2] <= 5.0, start = 0.5)
+    JuMP.@constraint(jm_natobj, y[1]^2 + y[2] - 1.0 <= 0)
+    dm_natobj = NonconvexCore.DictModel(jm_natobj)
+    set_objective!(
+        dm_natobj,
+        z -> eltype(z[:y]) === Float64 ?
+            (z[:y][1] - 0.1)^2 + (z[:y][2] - 0.2)^2 :
+            error("native objective does not support Dual"),
+    )
+    @test_throws ErrorException optimize(
+        dm_natobj, IPMAlg(); options=IPMOptions(max_iter=2)
+    )
+    @test_throws ErrorException optimize(
+        dm_natobj, IPMAlg(); options=IPMOptions(slacks=true, max_iter=2)
+    )
+    jm_natcon = JuMP.Model()
+    JuMP.@variable(jm_natcon, -5.0 <= x[1:2] <= 5.0, start = 0.5)
+    JuMP.@objective(jm_natcon, Min, x[1]^2 + x[2]^2)
+    dm_natcon = NonconvexCore.DictModel(jm_natcon)
+    add_ineq_constraint!(
+        dm_natcon,
+        z -> eltype(z[:x]) === Float64 ?
+            [z[:x][1]^2 + z[:x][2] - 1.0] :
+            error("native constraint does not support Dual"),
+    )
+    @test_throws ErrorException optimize(
+        dm_natcon, IPMAlg(); options=IPMOptions(max_iter=2)
+    )
+    @test_throws ErrorException optimize(
+        dm_natcon, IPMAlg(); options=IPMOptions(slacks=true, max_iter=2)
+    )
     # direct Jacobian/Jacobian-transpose products
     g2 = x -> [x[1]^2, x[1] * x[2]]
     @test N.jacprod(g2, [2.0, 3.0], [0.5, -0.5]) ≈ [0.5, -1.0]

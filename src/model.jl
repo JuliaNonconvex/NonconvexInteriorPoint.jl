@@ -314,32 +314,28 @@ end
 # reserved for the trace estimators, whose probe draws must not be disturbed
 # by model construction).
 function _probe_linear(c, x0)
-    try
-        n = length(x0)
-        v0 = _vec(c(x0))
-        Δ1 = 1e-3 .* sin.(1.0:n)
-        v1p = _vec(c(x0 .+ Δ1))
-        v1m = _vec(c(x0 .- Δ1))
-        all(isfinite, v0) && all(isfinite, v1p) && all(isfinite, v1m) ||
-            return nothing
-        isapprox(v1p .+ v1m, 2 .* v0; rtol=1e-9, atol=1e-11) ||
-            return nothing
-        Δ2 = 1e-3 .* cos.(1.7 .* (1:n))
-        v2p = _vec(c(x0 .+ Δ2))
-        v2m = _vec(c(x0 .- Δ2))
-        all(isfinite, v2p) && all(isfinite, v2m) || return nothing
-        isapprox(v2p .+ v2m, 2 .* v0; rtol=1e-9, atol=1e-11) ||
-            return nothing
-        v12 = _vec(c(x0 .+ Δ1 .+ Δ2))
-        all(isfinite, v12) || return nothing
-        isapprox(v12, v1p .+ v2p .- v0; rtol=1e-9, atol=1e-11) ||
-            return nothing
-        _, J0 = value_jacobian(c, x0)
-        b = v0 .- J0 * x0
-        return J0, b
-    catch
+    n = length(x0)
+    v0 = _vec(c(x0))
+    Δ1 = 1e-3 .* sin.(1.0:n)
+    v1p = _vec(c(x0 .+ Δ1))
+    v1m = _vec(c(x0 .- Δ1))
+    all(isfinite, v0) && all(isfinite, v1p) && all(isfinite, v1m) ||
         return nothing
-    end
+    isapprox(v1p .+ v1m, 2 .* v0; rtol=1e-9, atol=1e-11) ||
+        return nothing
+    Δ2 = 1e-3 .* cos.(1.7 .* (1:n))
+    v2p = _vec(c(x0 .+ Δ2))
+    v2m = _vec(c(x0 .- Δ2))
+    all(isfinite, v2p) && all(isfinite, v2m) || return nothing
+    isapprox(v2p .+ v2m, 2 .* v0; rtol=1e-9, atol=1e-11) ||
+        return nothing
+    v12 = _vec(c(x0 .+ Δ1 .+ Δ2))
+    all(isfinite, v12) || return nothing
+    isapprox(v12, v1p .+ v2p .- v0; rtol=1e-9, atol=1e-11) ||
+        return nothing
+    _, J0 = value_jacobian(c, x0)
+    b = v0 .- J0 * x0
+    return J0, b
 end
 
 # Compatibility accessor for the shared JuMP/MOI evaluator. Released

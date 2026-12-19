@@ -712,41 +712,26 @@ function _assemble_kkt_hessian_dense!(
         _jump_barrier_hessian!(H, m, st.x, st.mu, opts)
         for (k, (c, set, mode)) in enumerate(m.setcons)
             Hh = similar(H)
-            fill!(Hh, 0.0)
-            ok = try
-                sd_barrier_hess_x!(
-                    Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
-                    opts.barrier.sd_type, opts,
-                )
-                true
-            catch
-                false
-            end
-            ok && (H .+= st.mu .* Hh)
+            sd_barrier_hess_x!(
+                Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
+                opts.barrier.sd_type, opts,
+            )
+            H .+= st.mu .* Hh
         end
     else
         fill!(H, 0.0)
-        try
-            copyto!(H, value_hessian(
-                z -> _scalar_barrier_objective(m, z, st.mu, opts; include_linear=false),
-                st.x,
-            ))
-        catch
-        end
+        copyto!(H, value_hessian(
+            z -> _scalar_barrier_objective(m, z, st.mu, opts; include_linear=false),
+            st.x,
+        ))
         _add_linear_ineq_barrier_hessian!(H, m, st.x, st.mu, opts)
         for (k, (c, set, mode)) in enumerate(m.setcons)
             Hh = similar(H)
-            fill!(Hh, 0.0)
-            ok = try
-                sd_barrier_hess_x!(
-                    Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
-                    opts.barrier.sd_type, opts,
-                )
-                true
-            catch
-                false
-            end
-            ok && (H .+= st.mu .* Hh)
+            sd_barrier_hess_x!(
+                Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
+                opts.barrier.sd_type, opts,
+            )
+            H .+= st.mu .* Hh
         end
     end
     _add_eq_lagrangian_hessian!(H, m, st.x, st.lamE)
@@ -2130,20 +2115,22 @@ function solve_kkt_krylov!(st::IPMState, m::IPMModel, opts::IPMOptions)
             H = if m.jump !== nothing
                 _jump_barrier_hessian!(zeros(st.n, st.n), m, st.x, st.mu, opts)
             else
-                try
-                    value_hessian(_barrier_closure(m, st.mu, opts), st.x)
-                catch
-                    zeros(st.n, st.n)
-                end
+                Hsc = value_hessian(
+                    z -> _scalar_barrier_objective(
+                        m, z, st.mu, opts; include_linear=false
+                    ),
+                    st.x,
+                )
+                _add_linear_ineq_barrier_hessian!(Hsc, m, st.x, st.mu, opts)
+                Hsc
             end
-            if m.jump !== nothing
-                for (k, (c, set, mode)) in enumerate(m.setcons)
-                    Hh = similar(H)
-                    sd_barrier_hess_x!(
-                        Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)), opts.barrier.sd_type, opts
-                    )
-                    H .+= st.mu .* Hh
-                end
+            for (k, (c, set, mode)) in enumerate(m.setcons)
+                Hh = similar(H)
+                sd_barrier_hess_x!(
+                    Hh, c, set, st.x, Val(_eff_mode(mode, st.mu, opts)),
+                    opts.barrier.sd_type, opts,
+                )
+                H .+= st.mu .* Hh
             end
             _add_eq_lagrangian_hessian!(H, m, st.x, st.lamE)
             @inbounds for i in 1:st.n

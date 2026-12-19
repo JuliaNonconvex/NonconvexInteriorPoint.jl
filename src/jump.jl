@@ -378,12 +378,7 @@ end
 function _native_barrier_hess!(H::AbstractMatrix, m, x, mu, opts, jump_feasible::Bool)
     _has_native_barrier_part(m) || return H
     ncl = z -> _native_barrier_part(m, z, mu, opts, jump_feasible)
-    Hn = try
-        value_hessian(ncl, x)
-    catch
-        return H
-    end
-    H .+= Hn
+    H .+= value_hessian(ncl, x)
     return H
 end
 
@@ -474,11 +469,8 @@ function _jump_barrier_hessprod!(
     if _has_native_barrier_part(m)
         jump_feasible = all(i -> !(ineq_barrier_rows(m)[i] && gvals[i] > -1e-6), 1:nineq)
         ncl = z -> _native_barrier_part(m, z, mu, opts, jump_feasible)
-        try
-            Hn = value_hessian(ncl, x)
-            mul!(y, Hn, dx, 1.0, 1.0)
-        catch
-        end
+        Hn = value_hessian(ncl, x)
+        mul!(y, Hn, dx, 1.0, 1.0)
     end
     if sel.box
         ε = 1e-6
@@ -592,10 +584,7 @@ function _jump_slacked_lagrangian_hessian!(
     # equality and slacked-inequality multiplier terms) via AD
     if _has_native_slacked_lagrangian(m)
         ncl = z -> _native_slacked_lagrangian_value(m, z, lamE, lamI)
-        try
-            H .+= value_hessian(ncl, x)
-        catch
-        end
+        H .+= value_hessian(ncl, x)
     end
     return H
 end
@@ -639,10 +628,7 @@ function _jump_slacked_lagrangian_hessprod!(
     end
     if _has_native_slacked_lagrangian(m)
         ncl = z -> _native_slacked_lagrangian_value(m, z, lamE, lamI)
-        try
-            y .+= hvp(ncl, x, dx)
-        catch
-        end
+        y .+= hvp(ncl, x, dx)
     end
     return y
 end
@@ -1431,10 +1417,7 @@ function _jump_stage_gradient_hessian_sparse!(
     end
     if _has_native_violation_part(m)
         ncl = z -> _native_violation_part(m, z; ε=ε)
-        try
-            H = H + sparse(value_hessian(ncl, x))
-        catch
-        end
+        H = H + sparse(value_hessian(ncl, x))
     end
     if m.obj !== nothing && !(m.jump_obj && isempty(m.relaxed_eqs) &&
                               isempty(m.relaxed_ineqs))
@@ -1498,10 +1481,7 @@ function _stage_objective_extra_hessian!(H::AbstractMatrix, m::IPMModel, x::Abst
         m.obj === nothing && return H
         ncl = z -> _aug_objective(m, z)
     end
-    try
-        H .+= w .* value_hessian(ncl, x)
-    catch
-    end
+    H .+= w .* value_hessian(ncl, x)
     return H
 end
 
@@ -1527,11 +1507,7 @@ function _stage_objective_extra_hessian_sparse(
     else
         ncl = z -> _aug_objective(m, z)
     end
-    try
-        return sparse(value_hessian(ncl, x))
-    catch
-        return spzeros(n, n)
-    end
+    return sparse(value_hessian(ncl, x))
 end
 
 # Sparse Hessian of the feasibility-stage violation objective for a
@@ -1593,10 +1569,7 @@ function _jump_violation_hessian_sparse!(
     end
     if _has_native_violation_part(m; slacked=slacked)
         ncl = z -> _native_violation_part(m, z; ε=ε, slacked=slacked)
-        try
-            H = H + sparse(value_hessian(ncl, x))
-        catch
-        end
+        H = H + sparse(value_hessian(ncl, x))
     end
     if m.obj !== nothing && !(m.jump_obj && isempty(m.relaxed_eqs) &&
                               isempty(m.relaxed_ineqs))
@@ -1679,10 +1652,7 @@ function _jump_violation_hessian!(
     end
     if _has_native_violation_part(m; slacked=slacked)
         ncl = z -> _native_violation_part(m, z; ε=ε, slacked=slacked)
-        try
-            H .+= value_hessian(ncl, x)
-        catch
-        end
+        H .+= value_hessian(ncl, x)
     end
     _stage_objective_extra_hessian!(H, m, x, w)
     @inbounds for i in 1:n
@@ -1757,11 +1727,8 @@ function _jump_violation_hessprod!(
     nji, nje = m.n_jump_ineq, m.n_jump_eq
     if _has_native_violation_part(m; slacked=slacked)
         ncl = z -> _native_violation_part(m, z; ε=ε, slacked=slacked)
-        try
-            Hn = value_hessian(ncl, x)
-            mul!(y, Hn, dx, 1.0, 1.0)
-        catch
-        end
+        Hn = value_hessian(ncl, x)
+        mul!(y, Hn, dx, 1.0, 1.0)
     end
     if w != 0.0
         Hw = zeros(length(y), length(y))
@@ -1802,7 +1769,10 @@ end
 function _native_violation_part(
     m::IPMModel, x::AbstractVector; ε::Float64=1e-2, slacked::Bool=false,
 )
-    v = 0.0
+    # Keep a zero derivative dependence on x even when no native row is
+    # active: forward-over-reverse AD otherwise receives a constant Float64
+    # gradient and fails instead of producing the zero Hessian.
+    v = 0.0 * sum(x)
     nji, nje = m.n_jump_ineq, m.n_jump_eq
     for (k, c) in enumerate(m.nlineqs)
         (nji > 0 ? k > 1 : true) || continue
