@@ -65,6 +65,25 @@ r = optimize(
 )
 ```
 
+### Built-in first-order inner optimizer
+
+For models that only expose first-order derivatives (for example TopOpt.jl
+simulation-based objectives), `IPMOptions(inner = FirstOrderInnerAlg())` uses
+a built-in projected L-BFGS inner solver with an Armijo backtracking line
+search on the smoothly extended barrier objective. Configure it with
+`FirstOrderInnerOptions`:
+
+```julia
+opts = IPMOptions(
+    inner = FirstOrderInnerAlg(),
+    inner_options = FirstOrderInnerOptions(memory = 10, max_iter = 200),
+)
+```
+
+The built-in solver supports box bounds and inequality-barrier constraints;
+models with equality constraints should use `PercivalAlg()` or `IpoptAlg()` as
+the inner optimizer.
+
 ## Linear algebra
 
 - `linear_solver = :auto`: `:auto` (Krylov if any matrix-free or

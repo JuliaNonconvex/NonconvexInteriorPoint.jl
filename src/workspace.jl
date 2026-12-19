@@ -70,6 +70,8 @@ function optimize!(workspace::IPMWorkspace)
     t0 = time()
     res = if opts.slacks || any_ineq_slacked(m)
         _ipm_solve_slacked!(m, opts, workspace.x0)
+    elseif opts.inner isa FirstOrderInnerAlg
+        _ipm_solve_inner_first_order!(m, opts, workspace.x0)
     elseif opts.inner === nothing
         r1 = _ipm_solve!(m, opts; x0=workspace.x0)
         # A terminal-μ stall with a large projected-dual residual can be a
@@ -841,6 +843,7 @@ const _INNER_FAILED_STATUSES = (
     :Not_Enough_Degrees_Of_Freedom,
     :Infeasible_Interior_Point,
     :Unrecoverable_Exception,
+    :not_strictly_feasible,
     "Diverging_Iterates",
     "Infeasible_Problem_Detected",
     "Invalid_Number_Detected",
@@ -864,6 +867,78 @@ function _inner_result_status(r)
         return getproperty(getproperty(r, :result), :status)
     end
     return :unknown
+end
+
+# Outer μ loop with the built-in first-order (extended-barrier) inner solver.
+function _ipm_solve_inner_first_order!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
+    _reset_function_scaling!(m)
+    _reset_bounds!(m)
+    m.strict[] = false
+    t0 = time()
+    x = _init_x!(copy(x0), m, opts)
+    for (k, (c, set, em)) in enumerate(m.setcons)
+        barrier_strictly_feasible(c, set, x) || throw(
+            ArgumentError(
+                "initial point is not strictly feasible for set constraint $k " *
+                "($(typeof(set))); IPMAlg requires a strictly feasible start for PSD constraints",
+            ),
+        )
+    end
+    n_eq_nl = length(m.nleqs)
+    n_eq_lin_real = m.linAeq === nothing ? 0 :
+        n_eq_lin(m) - count(m.fixed_bounds)
+    (n_eq_nl == 0 && n_eq_lin_real == 0) || throw(
+        ArgumentError(
+            "FirstOrderInnerAlg supports models without equality constraints " *
+            "(fixed bounds are allowed); use another inner optimizer such as " *
+            "PercivalAlg() or IpoptAlg() for equality-constrained models",
+        ),
+    )
+    if !_strictly_feasible_zone(m, x)
+        opts.verbose && println("feasibility stage: restoring feasibility")
+        _feasibility_stage!(m, x, opts; deadline=t0 + opts.max_time)
+    end
+    inner_opts = if opts.inner_options === nothing
+        FirstOrderInnerOptions()
+    elseif opts.inner_options isa FirstOrderInnerOptions
+        opts.inner_options
+    else
+        throw(
+            ArgumentError(
+                "inner_options must be FirstOrderInnerOptions() when " *
+                "inner = FirstOrderInnerAlg()",
+            ),
+        )
+    end
+    mu = opts.primal_mu_init
+    st = IPMState(m, x, mu)
+    fo_state = _FirstOrderInnerState()
+    for iter in 1:opts.max_iter
+        if time() - t0 > opts.max_time
+            return _final_result(m, st, :time_limit, iter, opts)
+        end
+        r = _first_order_inner_solve!(m, opts, st.x, st.mu, inner_opts, fo_state, t0)
+        copyto!(st.x, r.minimizer)
+        st.lamE .= 0.0
+        st.f = _aug_objective(m, st.x)
+        m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
+        barrier_gradient!(st.gf, m, st.x, st.mu, opts)
+        _load_slacks!(m, st, opts)
+        if st.mu <= opts.mu_min &&
+            st.mu <= 1e-9 &&
+            !(r.status in _INNER_FAILED_STATUSES) &&
+            isfinite(r.minimum)
+            primal_inf = max(
+                isempty(st.cE) ? 0.0 : maximum(abs, st.cE),
+                isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
+                _set_violation(m, st.x),
+            )
+            primal_inf <= opts.tol && return _final_result(m, st, :converged, iter, opts)
+        end
+        status, _, _ = _outer_update!(m, st, opts, iter, t0)
+        status === :continue || return _final_result(m, st, status, iter, opts)
+    end
+    return _final_result(m, st, :max_iter, opts.max_iter, opts)
 end
 
 function _ipm_solve_inner!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})

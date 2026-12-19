@@ -44,7 +44,8 @@ using ADTypes: ADTypes
 
 const DI = DifferentiationInterface
 
-export IPMAlg, IPMOptions, IPMResult, IPMEvaluationSelection, BarrierSelection
+export IPMAlg, IPMOptions, IPMResult, IPMEvaluationSelection, BarrierSelection,
+    FirstOrderInnerAlg, FirstOrderInnerOptions
 
 include("options.jl")
 include("result.jl")
@@ -56,6 +57,7 @@ include("trace_estimation.jl")
 include("kkt.jl")
 include("jump.jl")
 include("line_search.jl")
+include("inner_first_order.jl")
 include("slacked.jl")
 include("workspace.jl")
 

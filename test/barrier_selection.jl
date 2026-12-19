@@ -117,6 +117,27 @@ end
     @test r.status in (:converged, :max_iter)
     @test r.minimizer ≈ [3.0, 2.0] atol = 1e-3
 
+    # Built-in first-order inner optimizer (gradient-only L-BFGS).
+    m = Model(x -> x[1]^2 + x[2]^2)
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    add_ineq_constraint!(m, x -> 1.0 - x[1] - x[2])
+    opts = IPMOptions(
+        inner=FirstOrderInnerAlg(),
+        inner_options=FirstOrderInnerOptions(tol=1e-6, rel_tol=1e-8, max_iter=100),
+        tol=1e-6,
+    )
+    r = optimize(m, IPMAlg(), [2.0, 0.5]; options=opts)
+    @test r.status == :converged
+    @test r.minimizer ≈ [0.5, 0.5] atol = 1e-3
+
+    # FirstOrderInnerAlg does not handle equality constraints.
+    meq = Model(x -> x[1]^2 + x[2]^2)
+    addvar!(meq, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(meq, x -> x[1] + x[2] - 1.0)
+    @test_throws ArgumentError optimize(
+        meq, IPMAlg(), [0.4, 0.4]; options=IPMOptions(inner=FirstOrderInnerAlg())
+    )
+
     # The built-in inner solver (default) still solves the same problems.
     m = Model(x -> x[1]^2 + x[2]^2)
     addvar!(m, [-5.0, -5.0], [5.0, 5.0])
