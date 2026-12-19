@@ -106,7 +106,9 @@ end
 
     # bound relaxation is restored by the reset helper (no state leaks)
     vm, _, _ = NonconvexCore.tovecmodel(dm, x0)
-    opts = IPMOptions(slacks=true, adaptive_tau=true, watchdog_shortened_iterations_trigger=2)
+    opts = IPMOptions(
+        slacks=true, adaptive_tau=true, watchdog_shortened_iterations_trigger=2
+    )
     m = N.build_ipm_model(vm, opts)
     N._relax_bounds_around!(m, [5.0 - 1e-15, -5.0 + 1e-15], 1e-3)
     @test m.xl != m.xl_orig || m.xu != m.xu_orig
@@ -171,9 +173,7 @@ end
     jm_ = m.jump
     w = N._jump_slacked_weights(m, st.lamE, st.lamI)
     hv = zeros(length(jm_.hess_rows))
-    NonconvexCore.jump_hessian_lagrangian!(
-        jm_, hv, st.x, m.obj_scale, w
-    )
+    NonconvexCore.jump_hessian_lagrangian!(jm_, hv, st.x, m.obj_scale, w)
     Hraw = sparse(jm_.hess_rows, jm_.hess_cols, hv, m.n, m.n)
     Href = Hraw + sparse(transpose(Hraw)) - spdiagm(0 => diag(Hraw))
     Href = Href + spdiagm(0 => N._slacked_sigma_x(st, m, opts))
