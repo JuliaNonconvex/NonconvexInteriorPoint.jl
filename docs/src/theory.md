@@ -263,3 +263,16 @@ constraints carry a hard quadratic penalty). The inner-optimizer path
 terminates when the inner solver succeeds at `μ ≤ μ_min` with a
 primal-feasible point — the subproblem solution is `O(μ_min)` from the
 original optimum.
+
+For models that expose only first-order derivatives (for example
+simulation-based TopOpt.jl objectives), `IPMOptions(inner = FirstOrderInnerAlg())`
+uses a built-in projected L-BFGS inner solver with Armijo backtracking on the
+smoothly extended barrier objective. It supports box bounds and
+inequality-barrier constraints; models with equality constraints should use
+an inner optimizer such as `IpoptAlg()` or `PercivalAlg()`. `FirstOrderInnerOptions`
+controls the L-BFGS memory (`memory = 10`), iteration limit, and line-search
+parameters. Hybrid models mixing classical constraints with `SetProduct` or
+semidefinite set constraints are converted into barrier masks and equality
+rows; with `slacks=true`, inequality rows are rewritten as
+`c_I(x) + s = 0` with an explicit slack barrier while equality and set
+components retain their native representation.
