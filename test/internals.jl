@@ -189,14 +189,16 @@
     # Mixed JuMP/native models: user errors in native AD callbacks must not
     # be swallowed by the JuMP Hessian assembly.
     jm_natobj = JuMP.Model()
-    JuMP.@variable(jm_natobj, -5.0 <= y[1:2] <= 5.0, start = 0.5)
+    JuMP.@variable(jm_natobj, -5.0 <= y[1:2] <= 5.0, start=0.5)
     JuMP.@constraint(jm_natobj, y[1]^2 + y[2] - 1.0 <= 0)
     dm_natobj = NonconvexCore.DictModel(jm_natobj)
     set_objective!(
         dm_natobj,
-        z -> eltype(z[:y]) === Float64 ?
-            (z[:y][1] - 0.1)^2 + (z[:y][2] - 0.2)^2 :
-            error("native objective does not support Dual"),
+        z -> if eltype(z[:y]) === Float64
+            (z[:y][1] - 0.1)^2 + (z[:y][2] - 0.2)^2
+        else
+            error("native objective does not support Dual")
+        end,
     )
     @test_throws ErrorException optimize(
         dm_natobj, IPMAlg(); options=IPMOptions(max_iter=2)
@@ -205,14 +207,16 @@
         dm_natobj, IPMAlg(); options=IPMOptions(slacks=true, max_iter=2)
     )
     jm_natcon = JuMP.Model()
-    JuMP.@variable(jm_natcon, -5.0 <= x[1:2] <= 5.0, start = 0.5)
+    JuMP.@variable(jm_natcon, -5.0 <= x[1:2] <= 5.0, start=0.5)
     JuMP.@objective(jm_natcon, Min, x[1]^2 + x[2]^2)
     dm_natcon = NonconvexCore.DictModel(jm_natcon)
     add_ineq_constraint!(
         dm_natcon,
-        z -> eltype(z[:x]) === Float64 ?
-            [z[:x][1]^2 + z[:x][2] - 1.0] :
-            error("native constraint does not support Dual"),
+        z -> if eltype(z[:x]) === Float64
+            [z[:x][1]^2 + z[:x][2] - 1.0]
+        else
+            error("native constraint does not support Dual")
+        end,
     )
     @test_throws ErrorException optimize(
         dm_natcon, IPMAlg(); options=IPMOptions(max_iter=2)

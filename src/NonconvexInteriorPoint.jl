@@ -44,8 +44,13 @@ using ADTypes: ADTypes
 
 const DI = DifferentiationInterface
 
-export IPMAlg, IPMOptions, IPMResult, IPMEvaluationSelection, BarrierSelection,
-    FirstOrderInnerAlg, FirstOrderInnerOptions
+export IPMAlg,
+    IPMOptions,
+    IPMResult,
+    IPMEvaluationSelection,
+    BarrierSelection,
+    FirstOrderInnerAlg,
+    FirstOrderInnerOptions
 
 include("options.jl")
 include("result.jl")
