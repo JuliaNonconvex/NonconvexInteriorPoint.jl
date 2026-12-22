@@ -35,7 +35,9 @@ struct IPMResult{TM1,TM2,TD,TS,TR} <: AbstractResult
 end
 
 # Backwards-compatible 5-field constructor.
-function IPMResult(minimizer::TM1, minimum::TM2, status::Symbol, fcalls::Int, iterations::Int) where {TM1,TM2}
+function IPMResult(
+    minimizer::TM1, minimum::TM2, status::Symbol, fcalls::Int, iterations::Int
+) where {TM1,TM2}
     return IPMResult(
         minimizer,
         minimum,

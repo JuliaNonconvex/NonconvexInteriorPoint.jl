@@ -79,16 +79,20 @@ function optimize!(workspace::IPMWorkspace)
         # returned point with a fresh μ_init (and the feasibility stage
         # disabled) often recovers the better branch without changing the
         # final unslacked barrier semantics.
-        if r1 isa IPMResult && r1.status !== :converged && r1.status !== :time_limit &&
+        if r1 isa IPMResult &&
+            r1.status !== :converged &&
+            r1.status !== :time_limit &&
             !isempty(r1.minimizer)
             remaining = opts.max_time - (time() - t0)
             restart_feasible = all(
-                s -> barrier_strictly_feasible(s[1], s[2], r1.minimizer),
-                m.setcons,
+                s -> barrier_strictly_feasible(s[1], s[2], r1.minimizer), m.setcons
             )
             if remaining > 1.0 && restart_feasible
                 r2 = _ipm_solve!(
-                    m, opts; x0=r1.minimizer, skip_feasibility=true,
+                    m,
+                    opts;
+                    x0=r1.minimizer,
+                    skip_feasibility=true,
                     max_time_budget=remaining,
                 )
                 if r2 isa IPMResult &&
@@ -108,8 +112,16 @@ function optimize!(workspace::IPMWorkspace)
     elapsed = time() - t0
     if res isa IPMResult
         return IPMResult(
-            res.minimizer, res.minimum, res.status, res.fcalls, res.iterations,
-            res.duals, res.slacks, res.residuals, res.reason, res.barrier_mu,
+            res.minimizer,
+            res.minimum,
+            res.status,
+            res.fcalls,
+            res.iterations,
+            res.duals,
+            res.slacks,
+            res.residuals,
+            res.reason,
+            res.barrier_mu,
             elapsed,
         )
     end
@@ -159,7 +171,7 @@ end
 function _direct_sparse_kkt(m::IPMModel, st::IPMState, opts::IPMOptions)
     st.n + st.mE > 600 || return false
     return _can_use_sparse_kkt(m, opts) ||
-        _can_use_generic_sparse_kkt(m, opts; slacked=false)
+           _can_use_generic_sparse_kkt(m, opts; slacked=false)
 end
 
 function _init_x!(x::Vector{Float64}, m::IPMModel, opts::IPMOptions)
@@ -279,8 +291,10 @@ function _load_slacks!(m::IPMModel, st::IPMState, opts::IPMOptions)
     nji, nje = jm === nothing ? (0, 0) : (m.n_jump_ineq, m.n_jump_eq)
     cache = m.kkt_cache
     if jm !== nothing && nji + nje > 0
-        if cache isa SparseKKTCache && cache.scratch_jm === jm &&
-            cache.jac_valid && cache.jac_x == st.x &&
+        if cache isa SparseKKTCache &&
+            cache.scratch_jm === jm &&
+            cache.jac_valid &&
+            cache.jac_x == st.x &&
             _can_fast_jump_merit(m, opts)
             nje > 0 && copyto!(
                 view(st.cE, 1:nje),
@@ -290,10 +304,8 @@ function _load_slacks!(m::IPMModel, st::IPMState, opts::IPMOptions)
         else
             g = zeros(Float64, jm.nineq + jm.neq)
             NonconvexCore.jump_constraint_values!(jm, g, st.x)
-            nje > 0 && copyto!(
-                view(st.cE, 1:nje),
-                view(g, (jm.nineq + 1):(jm.nineq + jm.neq)),
-            )
+            nje > 0 &&
+                copyto!(view(st.cE, 1:nje), view(g, (jm.nineq + 1):(jm.nineq + jm.neq)))
             nji > 0 && copyto!(view(st.cI, 1:nji), view(g, 1:jm.nineq))
         end
     end
@@ -317,9 +329,7 @@ function _load_slacks!(m::IPMModel, st::IPMState, opts::IPMOptions)
 end
 
 # Re-evaluate the primal-barrier state residuals at the current st.x.
-function _refresh_barrier_state!(
-    m::IPMModel, st::IPMState, opts::IPMOptions
-)
+function _refresh_barrier_state!(m::IPMModel, st::IPMState, opts::IPMOptions)
     st.f = _aug_objective(m, st.x)
     m.counter[] += 1 + length(m.relaxed_eqs) + length(m.relaxed_ineqs)
     barrier_gradient!(st.gf, m, st.x, st.mu, opts)
@@ -413,8 +423,13 @@ end
 # "restoration accepted, no Newton step"; return 0.0 on failure.
 
 function _filter_backtrack!(
-    m::IPMModel, st::IPMState, opts::IPMOptions, xt, dx;
-    use_dense_j::Bool=false, deadline::Float64=Inf,
+    m::IPMModel,
+    st::IPMState,
+    opts::IPMOptions,
+    xt,
+    dx;
+    use_dense_j::Bool=false,
+    deadline::Float64=Inf,
 )
     γ = opts.filter_gamma
     β = opts.filter_beta
@@ -442,10 +457,10 @@ function _filter_backtrack!(
         end
         if isfinite(φt)
             pred = -α * dφbar
-            switching = pred > 0.0 &&
+            switching =
+                pred > 0.0 &&
                 α * ((-dφbar)^opts.switching_merit_exponent) >
-                opts.switching_delta *
-                max(θ_cur, 0.0)^opts.switching_infeasibility_exponent
+                opts.switching_delta * max(θ_cur, 0.0)^opts.switching_infeasibility_exponent
             if θt < β * st.theta_upper
                 if switching && θ_cur <= theta_min
                     actual = φ_cur - φt
@@ -456,21 +471,21 @@ function _filter_backtrack!(
                     merit_ok = true
                     if isfinite(φ_cur) && φt > φ_cur
                         mag = abs(φ_cur) > 10.0 ? log10(abs(φ_cur)) : 1.0
-                        if opts.filter_merit_max_increase + mag <
-                            log10(φt - φ_cur)
+                        if opts.filter_merit_max_increase + mag < log10(φt - φ_cur)
                             merit_ok = false
                         end
                     end
                     θ_ok = θt <= β * θ_cur + 10 * eps() * abs(θ_cur)
-                    φ_ok = isfinite(φ_cur) &&
-                        φt <= φ_cur - γ * θ_cur + 10 * eps() * abs(φ_cur)
-                    if merit_ok && θ_cur > 0.0 && (θ_ok || φ_ok) &&
+                    φ_ok =
+                        isfinite(φ_cur) && φt <= φ_cur - γ * θ_cur + 10 * eps() * abs(φ_cur)
+                    if merit_ok &&
+                        θ_cur > 0.0 &&
+                        (θ_ok || φ_ok) &&
                         _slacked_filter_acceptable(st.filter, θt, φt, β, γ)
                         dropped = _slacked_filter_add!(
-                            st.filter, θ_cur, φ_cur, β, γ, opts.filter_capacity,
+                            st.filter, θ_cur, φ_cur, β, γ, opts.filter_capacity
                         )
-                        isfinite(dropped) &&
-                            (st.theta_upper = min(st.theta_upper, dropped))
+                        isfinite(dropped) && (st.theta_upper = min(st.theta_upper, dropped))
                         return α
                     end
                 end
@@ -483,7 +498,10 @@ function _filter_backtrack!(
     # of a separate dense MINRES loop.
     time() > deadline && return 0.0
     _feasibility_stage!(
-        m, st.x, opts; max_iter=opts.feasibility_max_iter,
+        m,
+        st.x,
+        opts;
+        max_iter=opts.feasibility_max_iter,
         margin=opts.feasibility_margin,
         stop_tol=max(10 * opts.tol, 1e-7),
         deadline=deadline,
@@ -491,18 +509,19 @@ function _filter_backtrack!(
     time() > deadline && return 0.0
     θr = _filter_theta(m, st.x)
     φr = barrier_objective(m, st.x, st.mu, opts)
-    if isfinite(φr) &&
-        _slacked_filter_acceptable(st.filter, θr, φr, β, γ)
-        _slacked_filter_add!(
-            st.filter, θr, φr, β, γ, opts.filter_capacity
-        )
+    if isfinite(φr) && _slacked_filter_acceptable(st.filter, θr, φr, β, γ)
+        _slacked_filter_add!(st.filter, θr, φr, β, γ, opts.filter_capacity)
         return -1.0
     end
     return 0.0
 end
 
 function _newton_barrier_step!(
-    m::IPMModel, st::IPMState, opts::IPMOptions, mode::Symbol, xt::Vector{Float64};
+    m::IPMModel,
+    st::IPMState,
+    opts::IPMOptions,
+    mode::Symbol,
+    xt::Vector{Float64};
     deadline::Float64=Inf,
 )
     # --- evaluate (reuse the accepted-point state from the previous step
@@ -548,8 +567,7 @@ function _newton_barrier_step!(
     ok = if mode === :direct
         if st.n + st.mE > 600 && _can_use_sparse_kkt(m, opts)
             solve_kkt_sparse!(st, m, opts) || solve_kkt_dense!(st, m, opts)
-        elseif st.n + st.mE > 600 &&
-            _can_use_generic_sparse_kkt(m, opts; slacked=false)
+        elseif st.n + st.mE > 600 && _can_use_generic_sparse_kkt(m, opts; slacked=false)
             solve_kkt_sparse_generic!(st, m, opts) || solve_kkt_dense!(st, m, opts)
         else
             solve_kkt_dense!(st, m, opts)
@@ -595,16 +613,26 @@ function _newton_barrier_step!(
         dφ = _penalty_directional_derivative(st.gf, dx, st.cE, JEdx, ν)
     end
     cache_m = m.kkt_cache
-    φ0 = if m.jump !== nothing && _can_fast_jump_merit(m, opts) &&
-        cache_m isa SparseKKTCache && cache_m.scratch_jm === m.jump &&
-        cache_m.jac_valid && cache_m.jac_x == st.x
-        _jump_penalty_merit(
-            m, st, st.x, opts, ν, st.merit_g;
-            cached_gvals=cache_m.gvals, cached_f=m.obj_scale * st.f,
-        )
-    else
-        penalty_merit(m, st, st.x, opts; ν=ν)
-    end
+    φ0 =
+        if m.jump !== nothing &&
+            _can_fast_jump_merit(m, opts) &&
+            cache_m isa SparseKKTCache &&
+            cache_m.scratch_jm === m.jump &&
+            cache_m.jac_valid &&
+            cache_m.jac_x == st.x
+            _jump_penalty_merit(
+                m,
+                st,
+                st.x,
+                opts,
+                ν,
+                st.merit_g;
+                cached_gvals=cache_m.gvals,
+                cached_f=m.obj_scale * st.f,
+            )
+        else
+            penalty_merit(m, st, st.x, opts; ν=ν)
+        end
     accepted = false
     # A (near) pure-dual step, or a step that preserves the equalities to
     # first order (J_E dx ≈ 0): the exact-penalty merit is flat along dx and
@@ -625,9 +653,7 @@ function _newton_barrier_step!(
         end
     end
     if !accepted && opts.line_search === :filter
-        αf = _filter_backtrack!(
-            m, st, opts, xt, dx; use_dense_j=dense_j, deadline=deadline
-        )
+        αf = _filter_backtrack!(m, st, opts, xt, dx; use_dense_j=dense_j, deadline=deadline)
         if αf == -1.0
             accepted = true
             α = 0.0
@@ -656,7 +682,9 @@ function _newton_barrier_step!(
                 # backtracking trials
                 sol0 = copy(st.sol)
                 rhs0 = copy(st.rhs)
-                ok, αsoc = _barrier_soc!(m, st, opts, ν, φ0, dφ, α0, dx, dlam, xt, h_trial, cE_trial)
+                ok, αsoc = _barrier_soc!(
+                    m, st, opts, ν, φ0, dφ, α0, dx, dlam, xt, h_trial, cE_trial
+                )
                 copyto!(st.rhs, rhs0)
                 if ok
                     α = αsoc
@@ -674,9 +702,7 @@ function _newton_barrier_step!(
         # curvature of the exact-penalty term when equality multipliers are
         # very large, and its own restoration phase can move the iterate back
         # into a productive basin.
-        αf = _filter_backtrack!(
-            m, st, opts, xt, dx; use_dense_j=dense_j, deadline=deadline
-        )
+        αf = _filter_backtrack!(m, st, opts, xt, dx; use_dense_j=dense_j, deadline=deadline)
         if αf == -1.0
             accepted = true
             α = 0.0
@@ -731,8 +757,7 @@ function _barrier_soc!(
         # — it re-assembles the RHS from the state and would discard the SOC
         # right-hand side.
         ok = if _can_use_sparse_kkt(m, opts) && n + mE > 600
-            solve_kkt_sparse!(st, m, opts) ||
-                solve_kkt_dense!(st, m, opts; keep_rhs=true)
+            solve_kkt_sparse!(st, m, opts) || solve_kkt_dense!(st, m, opts; keep_rhs=true)
         else
             _scaled_eigen_kkt_solve!(st, n)
         end
@@ -759,7 +784,11 @@ end
 
 # Residual/convergence/μ bookkeeping shared by the outer loops.
 function _outer_update!(
-    m::IPMModel, st::IPMState, opts::IPMOptions, iter::Int, t0::Float64;
+    m::IPMModel,
+    st::IPMState,
+    opts::IPMOptions,
+    iter::Int,
+    t0::Float64;
     dual_inf::Union{Nothing,Float64}=nothing,
     primal_inf::Union{Nothing,Float64}=nothing,
 )
@@ -803,8 +832,7 @@ function _outer_update!(
             # a barrier parameter >= 1 would not decrease under the
             # superlinear power update; fall back to the linear factor so
             # the barrier schedule still reaches mu_min
-            mu_next < st.mu ||
-                (mu_next = opts.mu_linear_decrease_factor * st.mu)
+            mu_next < st.mu || (mu_next = opts.mu_linear_decrease_factor * st.mu)
             st.mu = max(opts.mu_min, mu_next)
         else
             st.mu = max(opts.mu_min, opts.mu_linear_decrease_factor * st.mu)
@@ -866,8 +894,7 @@ function _inner_result_status(r)
         return getproperty(r, :status)
     elseif hasproperty(r, :maxiter_reached)
         return getproperty(r, :maxiter_reached) ? :max_iter : :converged
-    elseif hasproperty(r, :result) &&
-        hasproperty(getproperty(r, :result), :status)
+    elseif hasproperty(r, :result) && hasproperty(getproperty(r, :result), :status)
         return getproperty(getproperty(r, :result), :status)
     end
     return :unknown
@@ -889,8 +916,7 @@ function _ipm_solve_inner_first_order!(m::IPMModel, opts::IPMOptions, x0::Vector
         )
     end
     n_eq_nl = length(m.nleqs)
-    n_eq_lin_real = m.linAeq === nothing ? 0 :
-        n_eq_lin(m) - count(m.fixed_bounds)
+    n_eq_lin_real = m.linAeq === nothing ? 0 : n_eq_lin(m) - count(m.fixed_bounds)
     (n_eq_nl == 0 && n_eq_lin_real == 0) || throw(
         ArgumentError(
             "FirstOrderInnerAlg supports models without equality constraints " *
@@ -921,7 +947,9 @@ function _ipm_solve_inner_first_order!(m::IPMModel, opts::IPMOptions, x0::Vector
     _first_order_clear!(fo_state)
     for iter in 1:opts.max_iter
         if time() - t0 > opts.max_time
-            return _final_result(m, st, :time_limit, iter, opts; compute_projected_dual=false)
+            return _final_result(
+                m, st, :time_limit, iter, opts; compute_projected_dual=false
+            )
         end
         r = _first_order_inner_solve!(m, opts, st.x, st.mu, inner_opts, fo_state, t0)
         copyto!(st.x, r.minimizer)
@@ -948,12 +976,17 @@ function _ipm_solve_inner_first_order!(m::IPMModel, opts::IPMOptions, x0::Vector
                 isempty(st.cI) ? 0.0 : maximum(v -> max(v, 0.0), st.cI),
                 _set_violation(m, st.x),
             )
-            primal_inf <= opts.tol && return _final_result(m, st, :converged, iter, opts; compute_projected_dual=false)
+            primal_inf <= opts.tol && return _final_result(
+                m, st, :converged, iter, opts; compute_projected_dual=false
+            )
         end
         status, _, _ = _outer_update!(m, st, opts, iter, t0)
-        status === :continue || return _final_result(m, st, status, iter, opts; compute_projected_dual=false)
+        status === :continue ||
+            return _final_result(m, st, status, iter, opts; compute_projected_dual=false)
     end
-    return _final_result(m, st, :max_iter, opts.max_iter, opts; compute_projected_dual=false)
+    return _final_result(
+        m, st, :max_iter, opts.max_iter, opts; compute_projected_dual=false
+    )
 end
 
 function _ipm_solve_inner!(m::IPMModel, opts::IPMOptions, x0::Vector{Float64})
@@ -1052,7 +1085,7 @@ function _strictly_feasible_zone(m::IPMModel, x::AbstractVector; slacked::Bool=f
         end
     end
     if m.linAeq !== nothing
-        maximum(abs, m.linAeq * x .- m.linbeq; init = 0.0) <= ε || return false
+        maximum(abs, m.linAeq * x .- m.linbeq; init=0.0) <= ε || return false
     end
     return true
 end
@@ -1065,19 +1098,24 @@ end
 # exactly on the boundary degenerates the barrier Hessian and stalls the
 # solver).
 function _violation_objective(
-    m::IPMModel, x::AbstractVector; ε::Float64=1e-2, slacked::Bool=false,
+    m::IPMModel,
+    x::AbstractVector;
+    ε::Float64=1e-2,
+    slacked::Bool=false,
     buf::Union{Nothing,AbstractVector}=nothing,
 )
     v = 0.0
     if m.jump !== nothing
         jm = m.jump
         nji, nje = m.n_jump_ineq, m.n_jump_eq
-        need_jump_ineq = nji > 0 &&
-            !(slacked && !m.nlineq_barrier[1])
+        need_jump_ineq = nji > 0 && !(slacked && !m.nlineq_barrier[1])
         need_jump_eq = nje > 0
         if need_jump_ineq || need_jump_eq
-            g = (buf !== nothing && length(buf) >= nji + nje) ?
-                buf : zeros(Float64, nji + nje)
+            g = if (buf !== nothing && length(buf) >= nji + nje)
+                buf
+            else
+                zeros(Float64, nji + nje)
+            end
             NonconvexCore.jump_constraint_values!(jm, g, x)
             if need_jump_ineq
                 @inbounds for i in 1:nji
@@ -1152,10 +1190,18 @@ mutable struct ViolationHessianOp
     prox::Float64
     slacked::Bool
 end
-ViolationHessianOp(
-    f, x::Vector{Float64}, δ::Float64, n::Int;
-    w::Float64=0.0, ε::Float64=1e-2, prox::Float64=0.0, slacked::Bool=false,
-) = ViolationHessianOp(f, x, δ, n, w, ε, prox, slacked)
+function ViolationHessianOp(
+    f,
+    x::Vector{Float64},
+    δ::Float64,
+    n::Int;
+    w::Float64=0.0,
+    ε::Float64=1e-2,
+    prox::Float64=0.0,
+    slacked::Bool=false,
+)
+    return ViolationHessianOp(f, x, δ, n, w, ε, prox, slacked)
+end
 Base.size(op::ViolationHessianOp) = (op.n, op.n)
 Base.size(op::ViolationHessianOp, d::Int) = size(op)[d]
 Base.eltype(::ViolationHessianOp) = Float64
@@ -1203,7 +1249,10 @@ end
 # iterations (the C¹-extended barrier then continues from wherever the
 # stage left off).
 function _feasibility_stage!(
-    m::IPMModel, x::Vector{Float64}, opts::IPMOptions; slacked::Bool=false,
+    m::IPMModel,
+    x::Vector{Float64},
+    opts::IPMOptions;
+    slacked::Bool=false,
     max_iter::Int=opts.feasibility_max_iter,
     x_ref::Union{Nothing,AbstractVector}=nothing,
     prox::Float64=0.0,
@@ -1220,32 +1269,43 @@ function _feasibility_stage!(
     # leave the feasibility dynamics intact. For the slacked path the
     # original inequalities are absorbed by slacks, so only the constraint
     # residuals matter and the margin must not bias active constraints.
-    wstage = objective_weight === nothing ?
-        (slacked ? opts.slacked_feasibility_objective_weight :
-         opts.feasibility_objective_weight) : objective_weight
-    ε = margin === nothing ?
-        (slacked ? opts.slacked_feasibility_margin : opts.feasibility_margin) : margin
-    stage_cons_buf = m.jump === nothing ? nothing :
-        zeros(Float64, m.n_jump_ineq + m.n_jump_eq)
+    wstage = if objective_weight === nothing
+        (
+        if slacked
+            opts.slacked_feasibility_objective_weight
+        else
+            opts.feasibility_objective_weight
+        end
+    )
+    else
+        objective_weight
+    end
+    ε = if margin === nothing
+        (slacked ? opts.slacked_feasibility_margin : opts.feasibility_margin)
+    else
+        margin
+    end
+    stage_cons_buf =
+        m.jump === nothing ? nothing : zeros(Float64, m.n_jump_ineq + m.n_jump_eq)
     fθ = z -> _violation_objective(m, z; ε=ε, buf=stage_cons_buf)
     fθ_last = Ref{Float64}(0.0)
-    f! = z -> begin
-        objval = if m.obj === nothing
-            0.0
-        elseif m.jump !== nothing && m.jump_obj
-            m.jump.objective_sign *
-                NonconvexCore.jump_objective_value(m.jump, z)
-        else
-            m.obj(z)::Real
+    f! =
+        z -> begin
+            objval = if m.obj === nothing
+                0.0
+            elseif m.jump !== nothing && m.jump_obj
+                m.jump.objective_sign * NonconvexCore.jump_objective_value(m.jump, z)
+            else
+                m.obj(z)::Real
+            end
+            fθval = fθ(z)
+            fθval isa Float64 && (fθ_last[] = fθval)
+            val = fθval + wstage * m.obj_scale * objval
+            if x_ref !== nothing && prox != 0.0
+                val += 0.5 * prox * sum(abs2, z .- x_ref)
+            end
+            val
         end
-        fθval = fθ(z)
-        fθval isa Float64 && (fθ_last[] = fθval)
-        val = fθval + wstage * m.obj_scale * objval
-        if x_ref !== nothing && prox != 0.0
-            val += 0.5 * prox * sum(abs2, z .- x_ref)
-        end
-        val
-    end
     xt = similar(x)
     g = similar(x)
     dx = similar(x)
@@ -1256,8 +1316,7 @@ function _feasibility_stage!(
     # (scaled down one order) and escalate until the sparse Cholesky succeeds
     # instead of falling back to a costly MINRES solve.
     δ_sparse = 1e-10
-    stage_work = (m.jump !== nothing && m.n > 512) ?
-        _StageSparseWorkspace(m) : nothing
+    stage_work = (m.jump !== nothing && m.n > 512) ? _StageSparseWorkspace(m) : nothing
     stage_chol = nothing
     stage_chol_ptr = nothing
     stage_chol_row = nothing
@@ -1289,19 +1348,16 @@ function _feasibility_stage!(
             δ = δ_sparse
             for retry in 1:30
                 okd = try
-                    same_pattern = stage_chol !== nothing &&
+                    same_pattern =
+                        stage_chol !== nothing &&
                         stage_chol_ptr === Hs.colptr &&
                         stage_chol_row === Hs.rowval
                     F = if same_pattern
-                        Ftry = cholesky!(
-                            stage_chol, Symmetric(Hs); shift=δ, check=false
-                        )
+                        Ftry = cholesky!(stage_chol, Symmetric(Hs); shift=δ, check=false)
                         issuccess(Ftry) || throw(LinearAlgebra.PosDefException(1))
                         Ftry
                     else
-                        Fnew = cholesky(
-                            Symmetric(Hs); shift=δ, check=false
-                        )
+                        Fnew = cholesky(Symmetric(Hs); shift=δ, check=false)
                         issuccess(Fnew) || throw(LinearAlgebra.PosDefException(1))
                         stage_chol = Fnew
                         stage_chol_ptr = Hs.colptr
@@ -1415,8 +1471,7 @@ function _feasibility_stage!(
                 lin_tol = 1e-8
             end
             if fθ_last[] <= stage_tol &&
-                (m.linAeq === nothing ||
-                 maximum(abs, m.linAeq * x .- m.linbeq) <= lin_tol)
+                (m.linAeq === nothing || maximum(abs, m.linAeq * x .- m.linbeq) <= lin_tol)
                 return nothing
             end
         end
@@ -1445,15 +1500,17 @@ function _lsq_equality_multipliers!(st::IPMState, m::IPMModel, opts::IPMOptions)
             rethrow()
         end
     end
-    isfinite(maximum(abs, λ; init = 0.0)) || return st
-    maximum(abs, λ; init = 0.0) <= _LSQ_MAX_NORM || return st
+    isfinite(maximum(abs, λ; init=0.0)) || return st
+    maximum(abs, λ; init=0.0) <= _LSQ_MAX_NORM || return st
     copyto!(st.lamE, λ)
     return st
 end
 
 function _ipm_solve!(
-    m::IPMModel, opts::IPMOptions;
-    x0::Vector{Float64}=m.x0, skip_feasibility::Bool=false,
+    m::IPMModel,
+    opts::IPMOptions;
+    x0::Vector{Float64}=m.x0,
+    skip_feasibility::Bool=false,
     max_time_budget::Float64=opts.max_time,
 )
     _reset_function_scaling!(m)
@@ -1494,9 +1551,7 @@ function _ipm_solve!(
     # line search fails): empty history and an infeasibility ceiling
     # (IPOPT/slacked convention), raised if the initial violation is larger.
     θ0 = _filter_theta(m, x)
-    st.theta_upper = max(
-        opts.filter_upper_bound, opts.filter_upper_bound_factor * θ0
-    )
+    st.theta_upper = max(opts.filter_upper_bound, opts.filter_upper_bound_factor * θ0)
     empty!(st.filter)
     xt = similar(x)
     nstall = 0
@@ -1536,9 +1591,11 @@ function _ipm_solve!(
             end
         end
         if status !== :ok
-            return time() - t0 > max_time_budget ?
-                _final_result(m, st, :time_limit, iter, opts) :
+            return if time() - t0 > max_time_budget
+                _final_result(m, st, :time_limit, iter, opts)
+            else
                 _final_result(m, st, :diverged, iter, opts)
+            end
         end
         # practical convergence when the inner Newton stalls
         if primal_inf <= opts.tol && kkt_inf <= max(100 * opts.tol, 1e-4) && st.mu <= 1e-9
@@ -1699,11 +1756,15 @@ function _projected_dual(m::IPMModel, x::AbstractVector, r::AbstractVector)
         btol = 1e-6 * max(1.0, abs(x[i]))
         if isfinite(m.xl[i]) && x[i] - m.xl[i] <= btol
             nact_b += 1
-            push!(bi, nact_b); push!(bj, i); push!(bv, -1.0)
+            push!(bi, nact_b)
+            push!(bj, i)
+            push!(bv, -1.0)
         end
         if isfinite(m.xu[i]) && m.xu[i] - x[i] <= btol
             nact_b += 1
-            push!(bi, nact_b); push!(bj, i); push!(bv, 1.0)
+            push!(bi, nact_b)
+            push!(bj, i)
+            push!(bv, 1.0)
         end
     end
     if nact_b > 0
@@ -1769,7 +1830,11 @@ function _projected_dual(m::IPMModel, x::AbstractVector, r::AbstractVector)
 end
 
 function _final_result(
-    m::IPMModel, st::IPMState, status::Symbol, iterations::Int, opts::IPMOptions;
+    m::IPMModel,
+    st::IPMState,
+    status::Symbol,
+    iterations::Int,
+    opts::IPMOptions;
     reason::Union{Nothing,Symbol}=nothing,
     compute_projected_dual::Bool=true,
 )
@@ -1787,7 +1852,7 @@ function _final_result(
         _objective_gradient(m, st.x, gf_true)
         m.obj_scale != 1.0 && (gf_true ./= m.obj_scale)
         dual_proj = _projected_dual(m, st.x, gf_true)
-        proj_scale = max(1.0, maximum(abs, gf_true; init = 0.0))
+        proj_scale = max(1.0, maximum(abs, gf_true; init=0.0))
         proj_tol = max(
             opts.projected_dual_factor * opts.tol * proj_scale,
             opts.projected_dual_tolerance,
@@ -1813,18 +1878,27 @@ function _final_result(
     else
         status
     end
-    duals = (; equality = copy(st.lamE))
+    duals = (; equality=copy(st.lamE))
     residuals = (;
         primal_inf,
         dual_inf,
-        projected_dual_inf = dual_proj,
-        complementarity = NaN,
-        barrier_mu = st.mu,
-        scaled = false,
+        projected_dual_inf=dual_proj,
+        complementarity=NaN,
+        barrier_mu=st.mu,
+        scaled=false,
     )
     return IPMResult(
-        copy(st.x), fmin, status, m.counter[], iterations,
-        duals, Float64[], residuals, reason_final, st.mu, 0.0,
+        copy(st.x),
+        fmin,
+        status,
+        m.counter[],
+        iterations,
+        duals,
+        Float64[],
+        residuals,
+        reason_final,
+        st.mu,
+        0.0,
     )
 end
 

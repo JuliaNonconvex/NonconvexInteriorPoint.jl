@@ -128,8 +128,17 @@ end
 function _MumpsWorkspace(n::Int, irn::Vector{Int32}, jcn::Vector{Int32})
     nnz = length(irn)
     ws = _MumpsWorkspace(
-        zeros(UInt8, sizeof(_MumpsStruc)), n, nnz, irn, jcn,
-        zeros(Float64, nnz), zeros(Float64, n), false, false, false, 0.0,
+        zeros(UInt8, sizeof(_MumpsStruc)),
+        n,
+        nnz,
+        irn,
+        jcn,
+        zeros(Float64, nnz),
+        zeros(Float64, n),
+        false,
+        false,
+        false,
+        0.0,
     )
     finalizer(_mumps_finalize!, ws)
     return ws
@@ -138,15 +147,13 @@ end
 function _mumps_call!(ws::_MumpsWorkspace)
     ptr = Ptr{UInt8}(pointer(ws.buf))
     GC.@preserve ws begin
-        ccall(
-            (:dmumps_c, MUMPS_seq_jll.libdmumps), Cvoid, (Ptr{UInt8},), ptr
-        )
+        ccall((:dmumps_c, MUMPS_seq_jll.libdmumps), Cvoid, (Ptr{UInt8},), ptr)
     end
     return ptr
 end
 
 function _mumps_finalize!(ws::_MumpsWorkspace)
-    ws.initialized || return
+    ws.initialized || return nothing
     ws.initialized = false
     try
         ptr = Ptr{UInt8}(pointer(ws.buf))
@@ -154,7 +161,7 @@ function _mumps_finalize!(ws::_MumpsWorkspace)
         _mumps_call!(ws)
     catch
     end
-    return
+    return nothing
 end
 
 function _mumps_initialize!(ws::_MumpsWorkspace)
@@ -272,8 +279,11 @@ end
 
 # One-shot symmetric lower-triangle solve used by sparse dual initialization.
 function _mumps_solve_lower_coo(
-    n::Int, irn::Vector{Int32}, jcn::Vector{Int32},
-    vals::Vector{Float64}, rhs::Vector{Float64},
+    n::Int,
+    irn::Vector{Int32},
+    jcn::Vector{Int32},
+    vals::Vector{Float64},
+    rhs::Vector{Float64},
 )
     ws = _MumpsWorkspace(n, irn, jcn)
     try
